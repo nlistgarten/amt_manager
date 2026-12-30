@@ -24,7 +24,7 @@ hex = "0.4"
 rand = "0.9"
 
 # TLS termination (always on; see load_tls_identity)
-rcgen = "0.13"
+rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "logging", "tls12"] }
 tokio-rustls = { version = "0.26" }
 sha2 = "0.10"
