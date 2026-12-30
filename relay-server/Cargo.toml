@@ -27,7 +27,7 @@ rand = "0.9"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "logging", "tls12"] }
 tokio-rustls = { version = "0.26" }
-sha2 = "0.10"
+sha2 = "0.11"
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "http2", "service"] }
 
 
