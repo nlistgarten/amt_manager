@@ -465,12 +465,13 @@ pub async fn end_serial_session(
 /// [`sol_write`], poll [`sol_is_closed`] for disconnects, and release with
 /// [`sol_close`]. `use_tls` selects the TLS redirection port (16995); when
 /// `cert_fingerprint` is provided (lowercase hex SHA-256), the TLS handshake
-/// enforces an exact leaf-certificate match.
+/// enforces an exact leaf-certificate match. The direct open has a 15-second
+/// deadline; a timeout closes the socket and can be retried.
 ///
 /// # Errors
 ///
-/// Returns a string description when the redirection connection or the CIRA
-/// handshake fails.
+/// Returns a string description when the redirection connection, TLS
+/// handshake or CIRA handshake fails or times out.
 #[frb]
 pub async fn sol_open_session(
     host: String,
@@ -564,12 +565,13 @@ impl From<crate::rfb::RfbFrame> for RfbVideoFrame {
 /// [`kvm_write`], poll [`kvm_is_closed`] for disconnects, and release with
 /// [`kvm_close`]. `use_tls` selects the TLS redirection port (16995); when
 /// `cert_fingerprint` is provided (lowercase hex SHA-256), the TLS handshake
-/// enforces an exact leaf-certificate match.
+/// enforces an exact leaf-certificate match. The direct open has a 15-second
+/// deadline; a timeout closes the socket and can be retried.
 ///
 /// # Errors
 ///
-/// Returns a string description when the redirection connection or the CIRA
-/// handshake fails.
+/// Returns a string description when the redirection connection, TLS
+/// handshake or CIRA handshake fails or times out.
 #[frb]
 pub async fn kvm_open_session(
     host: String,

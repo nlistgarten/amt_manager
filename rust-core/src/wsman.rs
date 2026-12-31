@@ -1563,6 +1563,10 @@ pub enum AmtError {
     /// The requested baud rate is not supported by AMT SOL.
     #[error("Invalid baud rate: {0}")]
     InvalidBaud(u32),
+
+    /// A direct redirection connection or handshake exceeded its deadline.
+    #[error("Connection timed out: {0}")]
+    Timeout(String),
 }
 
 // ============================================================================

@@ -491,9 +491,8 @@ impl ServerMessage {
         // Mirror of the original client's reads: status @1, authType @4,
         // u32 authDataLen @5..8, authData starts at offset 9.
         let raw_len = u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]);
-        let auth_data_len = usize::try_from(raw_len).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "auth_data_len overflow")
-        })?;
+        let auth_data_len = usize::try_from(raw_len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "auth_data_len overflow"))?;
         if auth_data_len > MAX_AUTH_DATA_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -863,6 +862,133 @@ fn describe_start_status(status: u8) -> String {
 // ============================================================================
 // Tests
 // ============================================================================
+
+/// Minimal fake AMT redirection peer shared by timeout tests in SOL/KVM.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::io;
+
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    use super::{
+        build_auth_query_methods, build_kvm_start, build_sol_settings, Protocol,
+        AUTH_METHOD_DIGEST_CNONCE, AUTH_METHOD_DIGEST_LEGACY, OP_AUTHENTICATE, OP_AUTH_REPLY,
+        OP_KVM_START, OP_SOL_SETTINGS, OP_START_REPLY, OP_START_SESSION, STATUS_SUCCESS,
+    };
+
+    fn start_reply(status: u8) -> Vec<u8> {
+        vec![OP_START_REPLY, status, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    fn auth_reply(status: u8, auth_type: u8, tlv: &[u8]) -> Vec<u8> {
+        let mut out = vec![OP_AUTH_REPLY, status, 0, 0, auth_type];
+        out.extend_from_slice(&u32::try_from(tlv.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(tlv);
+        out
+    }
+
+    fn methods_body(methods: &[u8]) -> Vec<u8> {
+        let mut out = vec![u8::try_from(methods.len()).unwrap()];
+        out.extend_from_slice(methods);
+        out
+    }
+
+    fn field(value: &[u8]) -> Vec<u8> {
+        let mut out = vec![u8::try_from(value.len()).unwrap()];
+        out.extend_from_slice(value);
+        out
+    }
+
+    async fn read_exact_n<S>(stream: &mut S, n: usize) -> io::Result<Vec<u8>>
+    where
+        S: AsyncRead + Unpin,
+    {
+        let mut buf = vec![0u8; n];
+        stream.read_exact(&mut buf).await?;
+        Ok(buf)
+    }
+
+    /// Drive one full CIRA handshake against a test client.
+    pub(crate) async fn serve_handshake<S>(stream: &mut S, protocol: Protocol) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let req = read_exact_n(stream, 8).await?;
+        if req[0] != OP_START_SESSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected start session",
+            ));
+        }
+        stream.write_all(&start_reply(STATUS_SUCCESS)).await?;
+
+        let req = read_exact_n(stream, 9).await?;
+        if req != build_auth_query_methods() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected auth methods query",
+            ));
+        }
+        let methods = auth_reply(
+            STATUS_SUCCESS,
+            0,
+            &methods_body(&[AUTH_METHOD_DIGEST_CNONCE, AUTH_METHOD_DIGEST_LEGACY]),
+        );
+        stream.write_all(&methods).await?;
+
+        let req = read_exact_n(stream, 9).await?;
+        if req[0] != OP_AUTHENTICATE || req[4] != AUTH_METHOD_DIGEST_CNONCE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected digest query",
+            ));
+        }
+        let total = u32::from_le_bytes([req[5], req[6], req[7], req[8]]) as usize;
+        let _ = read_exact_n(stream, total).await?;
+        let mut challenge = field(b"AMT realm");
+        challenge.extend_from_slice(&field(b"deadbeefnonce"));
+        challenge.extend_from_slice(&field(b"auth"));
+        stream
+            .write_all(&auth_reply(1, AUTH_METHOD_DIGEST_CNONCE, &challenge))
+            .await?;
+
+        let resp = read_exact_n(stream, 9).await?;
+        if resp[0] != OP_AUTHENTICATE || resp[4] != AUTH_METHOD_DIGEST_CNONCE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected digest response",
+            ));
+        }
+        let total = u32::from_le_bytes([resp[5], resp[6], resp[7], resp[8]]) as usize;
+        let _ = read_exact_n(stream, total).await?;
+        stream
+            .write_all(&auth_reply(STATUS_SUCCESS, AUTH_METHOD_DIGEST_CNONCE, &[]))
+            .await?;
+
+        match protocol {
+            Protocol::Sol => {
+                let req = read_exact_n(stream, build_sol_settings(1).len()).await?;
+                if req[0] != OP_SOL_SETTINGS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected SOL settings",
+                    ));
+                }
+            }
+            Protocol::Kvm => {
+                let req = read_exact_n(stream, build_kvm_start().len()).await?;
+                if req[0] != OP_KVM_START {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected KVM opener",
+                    ));
+                }
+            }
+            Protocol::Ider => {}
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1310,7 +1436,13 @@ mod tests {
         assert_eq!(acc, [] as [u8; 0]);
 
         let mut coalesced_auth = vec![OP_SERVER_KEEPALIVE, 0, 0, 0, 0, 0, 0, 0];
-        let mut ok_reply = vec![OP_AUTH_REPLY, STATUS_SUCCESS, 0, 0, AUTH_METHOD_DIGEST_CNONCE];
+        let mut ok_reply = vec![
+            OP_AUTH_REPLY,
+            STATUS_SUCCESS,
+            0,
+            0,
+            AUTH_METHOD_DIGEST_CNONCE,
+        ];
         ok_reply.extend_from_slice(&0u32.to_le_bytes());
         coalesced_auth.extend_from_slice(&ok_reply);
         peer.write_all(&coalesced_auth).await.unwrap();

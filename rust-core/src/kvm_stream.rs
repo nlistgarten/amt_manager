@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 
 use crate::cira::{self, Protocol, REDIRECT_PORT, REDIRECT_TLS_PORT};
 use crate::rfb::{RfbClient, RfbFrame};
-use crate::sol::DuplexStream;
+use crate::sol::{open_redirection, DirectOpen, DuplexStream, DIRECT_OPEN_TIMEOUT};
 use crate::wsman::AmtError;
 
 /// Maximum number of undecoded stream bytes buffered per session before new
@@ -84,11 +84,14 @@ impl Session {
 /// handshake for the KVM protocol (which sends the `0x40` data-transfer
 /// start frame), then starts the RFB conversation and spawns the background
 /// pump task. TLS requires a previously approved SHA-256 fingerprint.
-/// A mismatch aborts the handshake without retrying over plaintext.
+/// A mismatch aborts the handshake without retrying over plaintext. The whole
+/// open has a 15-second deadline; on timeout the socket is dropped and
+/// [`AmtError::Timeout`] is returned so the caller can retry.
 ///
 /// # Errors
 ///
-/// Propagates transport and authentication failures from the CIRA handshake.
+/// Propagates transport, TLS, timeout and authentication failures from the
+/// direct open and CIRA handshake.
 pub async fn open_session(
     host: &str,
     username: &str,
@@ -102,25 +105,42 @@ pub async fn open_session(
         REDIRECT_PORT
     };
 
-    let tcp = tokio::net::TcpStream::connect((host, redirect_port))
-        .await
-        .map_err(|e| AmtError::Auth(format!("redirection connect failed: {e}")))?;
+    open_session_to(
+        host,
+        redirect_port,
+        username,
+        password,
+        use_tls,
+        cert_fingerprint.as_deref(),
+        DIRECT_OPEN_TIMEOUT,
+    )
+    .await
+}
 
-    let mut stream: Box<dyn DuplexStream> = if use_tls {
-        let config = crate::sol::build_tls_config(cert_fingerprint.as_deref())?;
-        let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
-            .map_err(|_| AmtError::Auth(format!("invalid server name {host}")))?;
-        let connector = tokio_rustls::TlsConnector::from(config);
-        let tls = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| AmtError::Auth(format!("TLS handshake failed: {e}")))?;
-        Box::new(tls)
-    } else {
-        Box::new(tcp)
-    };
-
-    let redir = cira::handshake_with(stream.as_mut(), Protocol::Kvm, username, password).await?;
+/// Open a KVM session against an explicit redirection port and deadline.
+///
+/// Production uses ports 16994/16995 and [`DIRECT_OPEN_TIMEOUT`]; the explicit
+/// parameters let the timeout tests point at an ephemeral local listener.
+async fn open_session_to(
+    host: &str,
+    redirect_port: u16,
+    username: &str,
+    password: &str,
+    use_tls: bool,
+    cert_fingerprint: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<u64, AmtError> {
+    let (stream, redir) = open_redirection(DirectOpen {
+        host,
+        redirect_port,
+        protocol: Protocol::Kvm,
+        username,
+        password,
+        use_tls,
+        cert_fingerprint,
+        timeout,
+    })
+    .await?;
 
     start_pump(stream, redir)
 }
@@ -427,6 +447,114 @@ mod tests {
     }
 
     use super::*;
+    use std::time::{Duration, Instant};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn direct_kvm_open_times_out_and_closes_stalled_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 8];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0], cira::OP_START_SESSION);
+            let mut byte = [0u8; 1];
+            let read = stream.read(&mut byte).await.unwrap();
+            assert_eq!(read, 0, "client must close the stalled socket on timeout");
+        });
+
+        let started = Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            open_session_to(
+                "127.0.0.1",
+                addr.port(),
+                "admin",
+                "secret",
+                false,
+                None,
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("direct KVM open ignored its deadline")
+        .expect_err("stalled listener must not open a session");
+        assert!(
+            matches!(err, AmtError::Timeout(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(err.to_string().to_lowercase().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("stalled listener task did not finish")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_kvm_partial_handshake_times_out_and_retry_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 8];
+            first.read_exact(&mut request).await.unwrap();
+            first.write_all(&[cira::OP_START_REPLY, 0]).await.unwrap();
+            let mut byte = [0u8; 1];
+            let read = first.read(&mut byte).await.unwrap();
+            assert_eq!(read, 0, "partial handshake socket must close on timeout");
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            cira::test_support::serve_handshake(&mut second, Protocol::Kvm)
+                .await
+                .unwrap();
+            // Keep the successful peer open until the test closes the session.
+            let mut hold = [0u8; 1];
+            let _ = second.read(&mut hold).await;
+        });
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            open_session_to(
+                "127.0.0.1",
+                addr.port(),
+                "admin",
+                "secret",
+                false,
+                None,
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("partial handshake ignored its deadline")
+        .expect_err("partial handshake must time out");
+        assert!(
+            matches!(err, AmtError::Timeout(_)),
+            "unexpected error: {err:?}"
+        );
+
+        let id = tokio::time::timeout(
+            Duration::from_secs(2),
+            open_session_to(
+                "127.0.0.1",
+                addr.port(),
+                "admin",
+                "secret",
+                false,
+                None,
+                Duration::from_secs(1),
+            ),
+        )
+        .await
+        .expect("retry open ignored its deadline")
+        .expect("retry after timeout should open a KVM session");
+        close(id).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("fake device task did not finish")
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn direct_pump_delivers_consecutive_input_messages_before_close() {

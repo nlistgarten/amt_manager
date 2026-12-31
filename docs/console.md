@@ -1,6 +1,6 @@
 # Remote consoles
 
-Coordinate access with the person using the machine. Check that the device supports the selected feature, that redirection is configured and that its TLS certificate is verified. The direct and relay paths use the Rust core for redirection on port 16995.
+Coordinate access with the person using the machine. Check that the device supports the selected feature, that redirection is configured and that its TLS certificate is verified. The direct and relay paths use the Rust core for redirection on port 16995. A direct console open that does not complete its connection and handshake within 15 seconds fails with a timeout and closes the socket, so you can retry after checking connectivity.
 
 ## Why a control is disabled
 

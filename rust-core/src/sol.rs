@@ -32,6 +32,23 @@ const MAX_INCOMING_BYTES: usize = 1 << 20;
 /// Maximum buffered pre-parse CIRA frame bytes before closing the session.
 const MAX_ACC_BYTES: usize = 128 * 1024;
 
+/// Deadline for a direct SOL or KVM open (TCP connect, optional TLS handshake
+/// and the full CIRA authentication exchange). Matches the relay's open
+/// deadline and stays below the UI's 30-second wait.
+pub(crate) const DIRECT_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Parameters for one direct redirection connection attempt.
+pub(crate) struct DirectOpen<'a> {
+    pub(crate) host: &'a str,
+    pub(crate) redirect_port: u16,
+    pub(crate) protocol: Protocol,
+    pub(crate) username: &'a str,
+    pub(crate) password: &'a str,
+    pub(crate) use_tls: bool,
+    pub(crate) cert_fingerprint: Option<&'a str>,
+    pub(crate) timeout: Duration,
+}
+
 /// Object-safe alias for the bidirectional stream the pump tasks own.
 pub(crate) trait DuplexStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> DuplexStream for T {}
@@ -84,11 +101,14 @@ impl Session {
 /// Connects to port 16994 (plain) or 16995 (TLS), runs the full CIRA
 /// handshake for the SOL protocol, and spawns the background pump task.
 /// TLS requires an approved SHA-256 `cert_fingerprint`. The TLS
-/// handshake additionally enforces an exact leaf-certificate match.
+/// handshake additionally enforces an exact leaf-certificate match. The whole
+/// open has a 15-second deadline; on timeout the socket is dropped and
+/// [`AmtError::Timeout`] is returned so the caller can retry.
 ///
 /// # Errors
 ///
-/// Propagates transport and authentication failures from the CIRA handshake.
+/// Propagates transport, TLS, timeout and authentication failures from the
+/// direct open and CIRA handshake.
 pub async fn open_session(
     host: &str,
     port: u16,
@@ -104,27 +124,88 @@ pub async fn open_session(
     };
     let _ = port; // management port is unused; SOL always rides the redirection port
 
-    let tcp = tokio::net::TcpStream::connect((host, redirect_port))
-        .await
-        .map_err(|e| AmtError::Auth(format!("redirection connect failed: {e}")))?;
+    open_session_to(
+        host,
+        redirect_port,
+        username,
+        password,
+        use_tls,
+        cert_fingerprint.as_deref(),
+        DIRECT_OPEN_TIMEOUT,
+    )
+    .await
+}
 
-    let mut stream: Box<dyn DuplexStream> = if use_tls {
-        let config = build_tls_config(cert_fingerprint.as_deref())?;
-        let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
-            .map_err(|_| AmtError::Auth(format!("invalid server name {host}")))?;
-        let connector = tokio_rustls::TlsConnector::from(config);
-        let tls = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| AmtError::Auth(format!("TLS handshake failed: {e}")))?;
-        Box::new(tls)
-    } else {
-        Box::new(tcp)
-    };
-
-    let redir = cira::handshake_with(stream.as_mut(), Protocol::Sol, username, password).await?;
+/// Open a SOL session against an explicit redirection port and deadline.
+///
+/// Production uses ports 16994/16995 and [`DIRECT_OPEN_TIMEOUT`]; the explicit
+/// parameters let the timeout tests point at an ephemeral local listener.
+async fn open_session_to(
+    host: &str,
+    redirect_port: u16,
+    username: &str,
+    password: &str,
+    use_tls: bool,
+    cert_fingerprint: Option<&str>,
+    timeout: Duration,
+) -> Result<u64, AmtError> {
+    let (stream, redir) = open_redirection(DirectOpen {
+        host,
+        redirect_port,
+        protocol: Protocol::Sol,
+        username,
+        password,
+        use_tls,
+        cert_fingerprint,
+        timeout,
+    })
+    .await?;
 
     start_pump(stream, redir)
+}
+
+/// Connect, optionally complete TLS, and run the CIRA handshake within one
+/// deadline. Dropping the timed-out future also drops the socket, closing it.
+pub(crate) async fn open_redirection(
+    open: DirectOpen<'_>,
+) -> Result<(Box<dyn DuplexStream>, cira::RedirectionSession), AmtError> {
+    let DirectOpen {
+        host,
+        redirect_port,
+        protocol,
+        username,
+        password,
+        use_tls,
+        cert_fingerprint,
+        timeout,
+    } = open;
+
+    let attempt = async {
+        let tcp = tokio::net::TcpStream::connect((host, redirect_port))
+            .await
+            .map_err(|e| AmtError::Auth(format!("redirection connect failed: {e}")))?;
+
+        let mut stream: Box<dyn DuplexStream> = if use_tls {
+            let config = build_tls_config(cert_fingerprint)?;
+            let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+                .map_err(|_| AmtError::Auth(format!("invalid server name {host}")))?;
+            let connector = tokio_rustls::TlsConnector::from(config);
+            let tls = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| AmtError::Auth(format!("TLS handshake failed: {e}")))?;
+            Box::new(tls)
+        } else {
+            Box::new(tcp)
+        };
+
+        let redir = cira::handshake_with(stream.as_mut(), protocol, username, password).await?;
+        Ok((stream, redir))
+    };
+
+    tokio::time::timeout(timeout, attempt)
+        .await
+        .map_err(|_| AmtError::Timeout(format!("redirection open timed out after {timeout:?}")))?
 }
 
 fn start_pump(
@@ -538,7 +619,155 @@ mod tests {
     }
 
     use super::*;
+    use std::time::Instant;
+    use tokio::net::TcpListener;
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn direct_sol_open_times_out_and_closes_stalled_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 8];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[0], cira::OP_START_SESSION);
+            let mut byte = [0u8; 1];
+            let read = stream.read(&mut byte).await.unwrap();
+            assert_eq!(read, 0, "client must close the stalled socket on timeout");
+        });
+
+        let started = Instant::now();
+        let err = timeout(
+            Duration::from_secs(2),
+            open_session_to(
+                "127.0.0.1",
+                addr.port(),
+                "admin",
+                "secret",
+                false,
+                None,
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("direct SOL open ignored its deadline")
+        .expect_err("stalled listener must not open a session");
+        assert!(
+            matches!(err, AmtError::Timeout(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(err.to_string().to_lowercase().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        timeout(Duration::from_secs(2), server)
+            .await
+            .expect("stalled listener task did not finish")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_sol_partial_handshake_times_out_and_retry_succeeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 8];
+            first.read_exact(&mut request).await.unwrap();
+            first.write_all(&[cira::OP_START_REPLY, 0]).await.unwrap();
+            let mut byte = [0u8; 1];
+            let read = first.read(&mut byte).await.unwrap();
+            assert_eq!(read, 0, "partial handshake socket must close on timeout");
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            cira::test_support::serve_handshake(&mut second, Protocol::Sol)
+                .await
+                .unwrap();
+            // Keep the successful peer open until the test closes the session.
+            let mut hold = [0u8; 1];
+            let _ = second.read(&mut hold).await;
+        });
+
+        let err = timeout(
+            Duration::from_secs(2),
+            open_session_to(
+                "127.0.0.1",
+                addr.port(),
+                "admin",
+                "secret",
+                false,
+                None,
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("partial handshake ignored its deadline")
+        .expect_err("partial handshake must time out");
+        assert!(
+            matches!(err, AmtError::Timeout(_)),
+            "unexpected error: {err:?}"
+        );
+
+        let id = timeout(
+            Duration::from_secs(2),
+            open_session_to(
+                "127.0.0.1",
+                addr.port(),
+                "admin",
+                "secret",
+                false,
+                None,
+                Duration::from_secs(1),
+            ),
+        )
+        .await
+        .expect("retry open ignored its deadline")
+        .expect("retry after timeout should open a SOL session");
+        close(id).unwrap();
+        timeout(Duration::from_secs(2), server)
+            .await
+            .expect("fake device task did not finish")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_sol_tls_handshake_times_out_and_closes_stalled_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let first = stream.read(&mut buf).await.unwrap();
+            assert!(first > 0, "client should send a TLS ClientHello");
+            while stream.read(&mut buf).await.unwrap() > 0 {}
+        });
+
+        let pin = "00".repeat(32);
+        let started = Instant::now();
+        let err = timeout(
+            Duration::from_secs(2),
+            open_session_to(
+                "127.0.0.1",
+                addr.port(),
+                "admin",
+                "secret",
+                true,
+                Some(&pin),
+                Duration::from_millis(150),
+            ),
+        )
+        .await
+        .expect("direct SOL TLS open ignored its deadline")
+        .expect_err("stalled TLS peer must not open a session");
+        assert!(
+            matches!(err, AmtError::Timeout(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        timeout(Duration::from_secs(2), server)
+            .await
+            .expect("stalled TLS listener task did not finish")
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn serial_pump_reassembles_input_and_releases_on_close_or_cancel() {
@@ -644,13 +873,7 @@ mod tests {
         timeout(
             Duration::from_secs(2),
             pump(
-                &mut read,
-                &mut write,
-                &mut rx,
-                &incoming,
-                &closed,
-                2,
-                acc_seed,
+                &mut read, &mut write, &mut rx, &incoming, &closed, 2, acc_seed,
             ),
         )
         .await
