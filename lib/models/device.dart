@@ -13,6 +13,7 @@ class AmtDevice {
   final String model;
   final String serialNumber;
   final String uuid;
+  final String macAddress;
   final bool isOnline;
   final String managementMode;
   final List<String> tags;
@@ -40,6 +41,7 @@ class AmtDevice {
     this.model = 'AMT Device',
     this.serialNumber = '',
     this.uuid = '',
+    this.macAddress = '',
     this.isOnline = false,
     this.managementMode = 'out-of-band',
     this.tags = const [],
@@ -64,6 +66,7 @@ class AmtDevice {
       model: json['model'] as String? ?? 'AMT Device',
       serialNumber: json['serialNumber'] as String? ?? '',
       uuid: json['uuid'] as String? ?? '',
+      macAddress: json['macAddress'] as String? ?? '',
       isOnline: json['isOnline'] as bool? ?? false,
       managementMode: json['managementMode'] as String? ?? 'out-of-band',
       tags:
@@ -91,6 +94,7 @@ class AmtDevice {
       'model': model,
       'serialNumber': serialNumber,
       'uuid': uuid,
+      'macAddress': macAddress,
       'isOnline': isOnline,
       'managementMode': managementMode,
       'tags': tags,
@@ -112,6 +116,7 @@ class AmtDevice {
     String? model,
     String? serialNumber,
     String? uuid,
+    String? macAddress,
     bool? isOnline,
     String? managementMode,
     List<String>? tags,
@@ -131,6 +136,7 @@ class AmtDevice {
       model: model ?? this.model,
       serialNumber: serialNumber ?? this.serialNumber,
       uuid: uuid ?? this.uuid,
+      macAddress: macAddress ?? this.macAddress,
       isOnline: isOnline ?? this.isOnline,
       managementMode: managementMode ?? this.managementMode,
       tags: tags ?? this.tags,

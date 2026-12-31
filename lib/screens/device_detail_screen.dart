@@ -94,6 +94,7 @@ class _DeviceDetailScreenState extends ConsumerState<DeviceDetailScreen> {
         _infoRow('Model', device.model),
         _infoRow('Serial number', device.serialNumber),
         _infoRow('UUID', device.uuid),
+        _infoRow('MAC address', device.macAddress),
         _infoRow('Mode', device.managementMode),
       ]),
     ));

@@ -1413,8 +1413,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   DeviceInfo dco_decode_device_info(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 13)
-      throw Exception('unexpected arr length: expect 13 but see ${arr.length}');
+    if (arr.length != 14)
+      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
     return DeviceInfo(
       id: dco_decode_String(arr[0]),
       host: dco_decode_String(arr[1]),
@@ -1423,12 +1423,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       mode: dco_decode_String(arr[4]),
       status: dco_decode_String(arr[5]),
       macAddress: dco_decode_String(arr[6]),
-      serialNumber: dco_decode_String(arr[7]),
-      manufacturer: dco_decode_String(arr[8]),
-      model: dco_decode_String(arr[9]),
-      firmwareVersion: dco_decode_String(arr[10]),
-      certFingerprint: dco_decode_String(arr[11]),
-      hasCredentials: dco_decode_bool(arr[12]),
+      uuid: dco_decode_String(arr[7]),
+      serialNumber: dco_decode_String(arr[8]),
+      manufacturer: dco_decode_String(arr[9]),
+      model: dco_decode_String(arr[10]),
+      firmwareVersion: dco_decode_String(arr[11]),
+      certFingerprint: dco_decode_String(arr[12]),
+      hasCredentials: dco_decode_bool(arr[13]),
     );
   }
 
@@ -1715,6 +1716,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_mode = sse_decode_String(deserializer);
     var var_status = sse_decode_String(deserializer);
     var var_macAddress = sse_decode_String(deserializer);
+    var var_uuid = sse_decode_String(deserializer);
     var var_serialNumber = sse_decode_String(deserializer);
     var var_manufacturer = sse_decode_String(deserializer);
     var var_model = sse_decode_String(deserializer);
@@ -1729,6 +1731,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         mode: var_mode,
         status: var_status,
         macAddress: var_macAddress,
+        uuid: var_uuid,
         serialNumber: var_serialNumber,
         manufacturer: var_manufacturer,
         model: var_model,
@@ -2061,6 +2064,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.mode, serializer);
     sse_encode_String(self.status, serializer);
     sse_encode_String(self.macAddress, serializer);
+    sse_encode_String(self.uuid, serializer);
     sse_encode_String(self.serialNumber, serializer);
     sse_encode_String(self.manufacturer, serializer);
     sse_encode_String(self.model, serializer);

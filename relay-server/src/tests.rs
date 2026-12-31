@@ -12,6 +12,10 @@ mod enrollment;
 const TOKEN: &str = "fixture-only";
 const LIMIT: Duration = Duration::from_secs(10);
 
+fn identity_fixture() -> Value {
+    serde_json::from_str(include_str!("../../test/fixtures/device_identity.json")).unwrap()
+}
+
 struct Lab {
     state: RelayState,
     addr: std::net::SocketAddr,
@@ -381,7 +385,10 @@ async fn exercise_api() {
         if body.contains("BrokenRead") {
             return (StatusCode::INTERNAL_SERVER_ERROR,"<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope'><s:Body><s:Fault><s:Reason><s:Text>Access Denied</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>").into_response();
         }
-        "<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope'><s:Body><SystemName>Desk</SystemName><InstanceID>AMT</InstanceID><VersionString>16.1</VersionString><SessionID>fixture-media</SessionID><ReturnValue>0</ReturnValue></s:Body></s:Envelope>".into_response()
+        let fixture = identity_fixture();
+        let uuid = fixture["uuid"].as_str().unwrap();
+        let mac = fixture["macAddress"].as_str().unwrap();
+        format!("<s:Envelope xmlns:s='http://www.w3.org/2003/05/soap-envelope'><s:Body><SystemName>Desk</SystemName><InstanceID>AMT</InstanceID><VersionString>16.1</VersionString><OtherIdentifyingInfo>{uuid}</OtherIdentifyingInfo><MACAddress>{mac}</MACAddress><SessionID>fixture-media</SessionID><ReturnValue>0</ReturnValue></s:Body></s:Envelope>").into_response()
     }
     let app = Router::new()
         .route("/wsman", get(soap).post(soap))
@@ -399,6 +406,10 @@ async fn exercise_api() {
     assert_eq!(device["amtVersion"], "16.1");
     assert_eq!(device["ipAddress"], "127.0.0.1");
     assert_eq!(device["useTls"], false);
+    let fixture = identity_fixture();
+    assert_eq!(device["uuid"], fixture["uuid"]);
+    assert_eq!(device["macAddress"], fixture["macAddress"]);
+    assert_ne!(device["uuid"], device["macAddress"]);
     assert!(device["lastSeen"].is_number() && device["managementMode"].is_string());
     let list = lab
         .client
@@ -1816,6 +1827,33 @@ async fn sol_accumulator_caps_at_max_and_disconnects_on_overflow() {
     .unwrap();
 }
 
+#[test]
+fn relay_device_json_keeps_uuid_and_mac_separate() {
+    let fixture = identity_fixture();
+    let core_device = amt_manager_core::DeviceInfo {
+        id: "core-id".into(),
+        host: "192.0.2.10".into(),
+        port: 16993,
+        version: "16.1".into(),
+        mode: "Out-of-band".into(),
+        status: "Unlocked".into(),
+        mac_address: fixture["macAddress"].as_str().unwrap().into(),
+        uuid: fixture["uuid"].as_str().unwrap().into(),
+        serial_number: String::new(),
+        manufacturer: "Intel".into(),
+        model: "AMT Device".into(),
+        firmware_version: String::new(),
+        cert_fingerprint: String::new(),
+        has_credentials: true,
+    };
+    let relay_device = DeviceInfo::from_core(&core_device);
+    let json = serde_json::to_value(&relay_device).unwrap();
+    assert_eq!(json["id"], "core-id");
+    assert_eq!(json["uuid"], fixture["uuid"]);
+    assert_eq!(json["macAddress"], fixture["macAddress"]);
+    assert_ne!(json["uuid"], json["macAddress"]);
+}
+
 #[tokio::test]
 async fn add_device_resolves_port_zero_before_pin_guard_and_preserves_http_port() {
     // Pure helper checks cover port 0 resolution, case-insensitive pin-guard matching,
@@ -1834,6 +1872,7 @@ async fn add_device_resolves_port_zero_before_pin_guard_and_preserves_http_port(
         mode: "Out-of-band".into(),
         status: "Online".into(),
         mac_address: String::new(),
+        uuid: String::new(),
         serial_number: String::new(),
         manufacturer: "Intel".into(),
         model: "AMT".into(),

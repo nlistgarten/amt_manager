@@ -1284,7 +1284,7 @@ pub async fn test_device_connection(
         id: if info.uuid.is_empty() {
             Uuid::new_v4().to_string()
         } else {
-            info.uuid
+            info.uuid.clone()
         },
         host: host.to_string(),
         port: resolved_port,
@@ -1292,6 +1292,7 @@ pub async fn test_device_connection(
         mode: normalize_mode(&info.mode),
         status: normalize_status(&info.status),
         mac_address: info.mac_address,
+        uuid: info.uuid,
         serial_number: info.serial_number,
         manufacturer: info.manufacturer,
         model: info.model,
@@ -1989,5 +1990,79 @@ mod tests {
         let response = client.request(&soap).await.expect("request should succeed");
         assert!(response.is_success(), "status {}", response.status);
         assert!(response.fault.is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_keeps_uuid_and_mac_separate() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test/fixtures/device_identity.json")).unwrap();
+        let uuid = fixture["uuid"].as_str().unwrap().to_string();
+        let mac = fixture["macAddress"].as_str().unwrap().to_string();
+        assert_ne!(uuid, mac);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_uuid = uuid.clone();
+        let server_mac = mac.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            // GET challenge plus an unauthenticated and authenticated Enumerate
+            // for each of the four resources read_device_info probes.
+            for _ in 0..9 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                if request.to_ascii_lowercase().contains("authorization:") {
+                    let body = if request.contains(SETUP_SERVICE_URI) {
+                        r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:n="urn:fixture"><s:Body><n:AMT_SetupAndConfigurationService><n:SystemName>Lab Node</n:SystemName><n:OperatingMode>2</n:OperatingMode></n:AMT_SetupAndConfigurationService></s:Body></s:Envelope>"#.to_string()
+                    } else if request.contains(SOFTWARE_IDENTITY_URI) {
+                        r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:n="urn:fixture"><s:Body><n:CIM_SoftwareIdentity><n:InstanceID>AMT</n:InstanceID><n:VersionString>16.1.5</n:VersionString></n:CIM_SoftwareIdentity></s:Body></s:Envelope>"#.to_string()
+                    } else if request.contains(ETHERNET_PORT_URI) {
+                        format!(
+                            r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:n="urn:fixture"><s:Body><n:AMT_EthernetPortSettings><n:MACAddress>{server_mac}</n:MACAddress></n:AMT_EthernetPortSettings></s:Body></s:Envelope>"#
+                        )
+                    } else {
+                        format!(
+                            r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:n="urn:fixture"><s:Body><n:CIM_ComputerSystem><n:OtherIdentifyingInfo>{server_uuid}</n:OtherIdentifyingInfo></n:CIM_ComputerSystem></s:Body></s:Envelope>"#
+                        )
+                    };
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                    let _ = stream.flush();
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"AMT\", nonce=\"abc123\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let device = test_device_connection(
+            &addr.ip().to_string(),
+            addr.port(),
+            "admin",
+            &fixture_password(),
+            false,
+            None,
+        )
+        .await
+        .expect("probe should succeed");
+        assert_eq!(device.uuid, uuid);
+        assert_eq!(device.mac_address, mac);
+        assert_ne!(device.uuid, device.mac_address);
+        assert_eq!(device.version, "16.1.5");
+        assert_eq!(device.model, "Lab Node");
     }
 }

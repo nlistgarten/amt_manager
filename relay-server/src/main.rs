@@ -77,6 +77,8 @@ struct DeviceInfo {
     #[serde(rename = "serialNumber")]
     serial_number: String,
     uuid: String,
+    #[serde(rename = "macAddress", default)]
+    mac_address: String,
     #[serde(rename = "isOnline")]
     is_online: bool,
     #[serde(rename = "managementMode", alias = "management_mode")]
@@ -113,6 +115,7 @@ impl DeviceInfo {
             model: "AMT Device".to_string(),
             serial_number: String::new(),
             uuid: String::new(),
+            mac_address: String::new(),
             is_online: true,
             management_mode: "out-of-band".to_string(),
             tags: Vec::new(),
@@ -134,11 +137,8 @@ impl DeviceInfo {
         device.manufacturer = core_device.manufacturer.clone();
         device.model = core_device.model.clone();
         device.serial_number = core_device.serial_number.clone();
-        device.uuid = if core_device.mac_address.is_empty() {
-            String::new()
-        } else {
-            core_device.mac_address.clone()
-        };
+        device.uuid = core_device.uuid.clone();
+        device.mac_address = core_device.mac_address.clone();
         device.management_mode = core_device.mode.to_ascii_lowercase();
         device.tags = vec![core_device.status.clone()];
         device.cert_fingerprint = core_device.cert_fingerprint.clone();

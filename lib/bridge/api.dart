@@ -461,6 +461,9 @@ class DeviceInfo {
   final String mode;
   final String status;
   final String macAddress;
+
+  /// Device UUID/GUID reported by the controller, kept separate from the MAC.
+  final String uuid;
   final String serialNumber;
   final String manufacturer;
   final String model;
@@ -478,6 +481,7 @@ class DeviceInfo {
     required this.mode,
     required this.status,
     required this.macAddress,
+    required this.uuid,
     required this.serialNumber,
     required this.manufacturer,
     required this.model,
@@ -495,6 +499,7 @@ class DeviceInfo {
       mode.hashCode ^
       status.hashCode ^
       macAddress.hashCode ^
+      uuid.hashCode ^
       serialNumber.hashCode ^
       manufacturer.hashCode ^
       model.hashCode ^
@@ -514,6 +519,7 @@ class DeviceInfo {
           mode == other.mode &&
           status == other.status &&
           macAddress == other.macAddress &&
+          uuid == other.uuid &&
           serialNumber == other.serialNumber &&
           manufacturer == other.manufacturer &&
           model == other.model &&
