@@ -537,76 +537,162 @@ class AmtService {
       .replaceAll('"', '&quot;');
 }
 
+/// Native IDER operations used by [IderService].
+abstract interface class IderBackend {
+  bool get available;
+
+  Future<IderSession> start({
+    required String deviceId,
+    required String host,
+    required int port,
+    required String username,
+    required String password,
+    required bool useTls,
+    String? certificatePin,
+    required String isoPath,
+  });
+
+  Future<void> end({
+    required String host,
+    required int port,
+    required String username,
+    required String password,
+    required bool useTls,
+    String? certificatePin,
+    required String sessionId,
+  });
+}
+
+class _NativeIderBackend implements IderBackend {
+  const _NativeIderBackend();
+
+  @override
+  bool get available => RustLib.instance.initialized;
+
+  @override
+  Future<IderSession> start({
+    required String deviceId,
+    required String host,
+    required int port,
+    required String username,
+    required String password,
+    required bool useTls,
+    String? certificatePin,
+    required String isoPath,
+  }) =>
+      startIderSession(
+        deviceId: deviceId,
+        host: host,
+        port: port,
+        username: username,
+        password: password,
+        useTls: useTls,
+        certificatePin: certificatePin,
+        isoPath: isoPath,
+      );
+
+  @override
+  Future<void> end({
+    required String host,
+    required int port,
+    required String username,
+    required String password,
+    required bool useTls,
+    String? certificatePin,
+    required String sessionId,
+  }) =>
+      endIderSession(
+        host: host,
+        port: port,
+        username: username,
+        password: password,
+        useTls: useTls,
+        certificatePin: certificatePin,
+        sessionId: sessionId,
+      );
+}
+
 /// IDER (IDE Redirection) operations — attach/detach ISO images.
 ///
-/// Prefers the relay server when one is configured (works on all platforms,
-/// including mobile); falls back to the native Rust core for direct
-/// desktop connections.
+/// Uses the native Rust core when available; falls back to the relay server
+/// when the native library is unavailable (including on mobile).
 class IderService {
-  final _storage = StorageService();
+  IderService({
+    StorageService? storage,
+    RelayTrust? relayTrust,
+    IderBackend? backend,
+    Duration timeout = const Duration(seconds: 25),
+  })  : _storage = storage ?? StorageService(),
+        _trust = relayTrust ?? RelayTrust.instance,
+        _backend = backend ?? const _NativeIderBackend(),
+        _timeout = timeout;
+
+  final StorageService _storage;
+  final RelayTrust _trust;
+  final IderBackend _backend;
+  final Duration _timeout;
 
   /// Attach an ISO image to [device] via IDER.
   ///
   /// [isoPath] may be a URL the device can fetch directly (recommended) or
   /// a local path shared with the device. Returns the created session.
   Future<IderSession> attachIso(AmtDevice device, String isoPath) async {
-    // Prefer the relay path: it holds device credentials and works on every
-    // platform, including mobile where the native FFI library is absent.
+    if (_backend.available) {
+      final pin = await verifiedDevicePin(_storage, device);
+      final password = await _storage.getPassword(device.id);
+      if (password == null) {
+        throw Exception('No credentials found for device ${device.name}');
+      }
+      final credential = await _storage.getCredential(device.id);
+      return _backend.start(
+        certificatePin: pin,
+        useTls: device.useTls,
+        deviceId: device.id,
+        host: device.ipAddress,
+        port: device.managementPort,
+        username: credential?.username ?? 'admin',
+        password: password,
+        isoPath: isoPath,
+      );
+    }
     final relayUrl = await _storage.getRelayServerUrl();
     if (relayUrl != null && relayUrl.isNotEmpty) {
       return _attachViaRelay(device, isoPath, relayUrl);
     }
-    if (!RustLib.instance.initialized) {
-      throw Exception(
-        'IDER requires either a configured relay server or the native '
-        'Rust core; neither is available',
-      );
-    }
-    final pin = await verifiedDevicePin(_storage, device);
-    final password = await _storage.getPassword(device.id);
-    if (password == null) {
-      throw Exception('No credentials found for device ${device.name}');
-    }
-    final credential = await _storage.getCredential(device.id);
-    return startIderSession(
-      certificatePin: pin,
-      useTls: device.useTls,
-      deviceId: device.id,
-      host: device.ipAddress,
-      port: device.managementPort,
-      username: credential?.username ?? 'admin',
-      password: password,
-      isoPath: isoPath,
+    throw Exception(
+      'IDER requires either a configured relay server or the native '
+      'Rust core; neither is available',
     );
   }
 
   /// Detach previously attached IDER media for [device].
   Future<void> detachIso(AmtDevice device, String sessionId) async {
+    if (_backend.available) {
+      final pin = await verifiedDevicePin(_storage, device);
+      final password = await _storage.getPassword(device.id);
+      if (password == null) {
+        throw Exception('No credentials found for device ${device.name}');
+      }
+      final credential = await _storage.getCredential(device.id);
+      await _backend.end(
+        certificatePin: pin,
+        useTls: device.useTls,
+        host: device.ipAddress,
+        port: device.managementPort,
+        username: credential?.username ?? 'admin',
+        password: password,
+        sessionId: sessionId,
+      );
+      return;
+    }
     final relayUrl = await _storage.getRelayServerUrl();
     if (relayUrl != null && relayUrl.isNotEmpty) {
       await _detachViaRelay(device, sessionId, relayUrl);
       return;
     }
-    if (!RustLib.instance.initialized) {
-      throw Exception(
-        'IDER requires either a configured relay server or the native '
-        'Rust core; neither is available',
-      );
-    }
-    final pin = await verifiedDevicePin(_storage, device);
-    final password = await _storage.getPassword(device.id);
-    if (password == null) {
-      throw Exception('No credentials found for device ${device.name}');
-    }
-    final credential = await _storage.getCredential(device.id);
-    await endIderSession(
-      certificatePin: pin,
-      useTls: device.useTls,
-      host: device.ipAddress,
-      port: device.managementPort,
-      username: credential?.username ?? 'admin',
-      password: password,
-      sessionId: sessionId,
+    throw Exception(
+      'IDER requires either a configured relay server or the native '
+      'Rust core; neither is available',
     );
   }
 
@@ -615,7 +701,7 @@ class IderService {
     String isoPath,
     String relayUrl,
   ) async {
-    final client = await RelayTrust.instance.clientFor(relayUrl);
+    final client = await _trust.clientFor(relayUrl);
     try {
       final response = await client
           .post(
@@ -623,7 +709,7 @@ class IderService {
             headers: await _storage.relayHeaders(),
             body: jsonEncode({'deviceId': device.id, 'isoPath': isoPath}),
           )
-          .timeout(const Duration(seconds: 25));
+          .timeout(_timeout);
       Failure.checkRelay(response.statusCode);
       final data = jsonDecode(response.body) as Map<String, dynamic>;
       if (data['status'] == 'error') {
@@ -645,7 +731,7 @@ class IderService {
     String sessionId,
     String relayUrl,
   ) async {
-    final client = await RelayTrust.instance.clientFor(relayUrl);
+    final client = await _trust.clientFor(relayUrl);
     try {
       final uri = Uri.parse('$relayUrl/api/ider/stop')
           .replace(queryParameters: {'deviceId': device.id});
@@ -655,7 +741,7 @@ class IderService {
             headers: await _storage.relayHeaders(),
             body: jsonEncode({'sessionId': sessionId}),
           )
-          .timeout(const Duration(seconds: 25));
+          .timeout(_timeout);
       Failure.checkRelay(response.statusCode);
       final data = jsonDecode(response.body) as Map<String, dynamic>;
       if (data['status'] == 'error') {

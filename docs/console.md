@@ -32,6 +32,6 @@ If the relay shows statistics without a picture, check that the native H.264 dec
 
 **Serial over LAN** opens a terminal. The device controls the baud rate. After a disconnect, reconnect and inspect the prompt before typing. Previous input is not replayed.
 
-**IDE redirection (IDER)** requests ISO attach or detach, preferring the relay when configured. Confirm that the image path is available on the system handling the request. Check the actual mount on the host before relying on it.
+**IDE redirection (IDER)** requests ISO attach or detach. It prefers the native Rust core for a direct connection when available and falls back to the configured relay when it is not. Confirm that the image path is available on the system handling the request. Check the actual mount on the host before relying on it.
 
 Video, input, serial and media behavior still need hardware testing. Screen sharing and file transfer remain on the [KVM roadmap](https://github.com/nlistgarten/amt_manager/issues/9).
