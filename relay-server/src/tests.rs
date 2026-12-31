@@ -173,6 +173,116 @@ impl Lab {
     }
 }
 
+fn rfb_server_init(width: u16, height: u16) -> Vec<u8> {
+    let mut init = Vec::new();
+    init.extend_from_slice(&width.to_be_bytes());
+    init.extend_from_slice(&height.to_be_bytes());
+    init.extend_from_slice(&[8, 8, 0, 1]);
+    init.extend_from_slice(&7u16.to_be_bytes());
+    init.extend_from_slice(&7u16.to_be_bytes());
+    init.extend_from_slice(&3u16.to_be_bytes());
+    init.extend_from_slice(&[5, 2, 0, 0, 0, 0]);
+    init.extend_from_slice(&0u32.to_be_bytes());
+    init
+}
+
+fn rfb_raw_update() -> Vec<u8> {
+    // FramebufferUpdate with one 2x1 RAW tile: RGB332 red then green.
+    let mut update = vec![0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0];
+    update.extend_from_slice(&[0xe0, 0x1c]);
+    update
+}
+
+async fn read_rfb_bytes(
+    device: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    len: usize,
+) -> Vec<u8> {
+    let mut buf = vec![0; len];
+    device.read_exact(&mut buf).await.unwrap();
+    buf
+}
+
+async fn expect_rfb_bytes(
+    device: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    expected: &[u8],
+) {
+    let actual = read_rfb_bytes(device, expected.len()).await;
+    assert_eq!(actual, expected);
+}
+
+/// Complete the RFB 3.8 exchange the relay drives after `negotiate` returns.
+async fn complete_rfb_handshake(
+    device: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    width: u16,
+    height: u16,
+) {
+    device.write_all(b"RFB 003.008\n").await.unwrap();
+    expect_rfb_bytes(device, b"RFB 003.008\n").await;
+    device.write_all(&[2, 1, 128]).await.unwrap();
+    expect_rfb_bytes(device, &[1]).await;
+    device.write_all(&[0, 0, 0, 0]).await.unwrap();
+    expect_rfb_bytes(device, &[1]).await;
+    device
+        .write_all(&rfb_server_init(width, height))
+        .await
+        .unwrap();
+    let encodings = read_rfb_bytes(device, 16).await;
+    assert_eq!(encodings[0], 2, "SetEncodings");
+    assert_eq!(&encodings[2..4], &3u16.to_be_bytes());
+    let pixel_format = read_rfb_bytes(device, 20).await;
+    assert_eq!(pixel_format[0], 0, "SetPixelFormat");
+    assert_eq!(&pixel_format[4..8], &[8, 8, 0, 1]);
+    let request = read_rfb_bytes(device, 10).await;
+    assert_eq!(request[0], 3, "FramebufferUpdateRequest");
+    assert_eq!(request[1], 1, "incremental request");
+    assert_eq!(&request[6..8], &width.to_be_bytes());
+    assert_eq!(&request[8..10], &height.to_be_bytes());
+}
+
+fn assert_relay_kvm_frame(bytes: &[u8], width: u32, height: u32, sequence: u64, rgba: &[u8]) {
+    assert_eq!(&bytes[..4], b"KVM1");
+    assert_eq!(u32::from_be_bytes(bytes[4..8].try_into().unwrap()), width);
+    assert_eq!(u32::from_be_bytes(bytes[8..12].try_into().unwrap()), height);
+    assert_eq!(
+        u64::from_be_bytes(bytes[12..20].try_into().unwrap()),
+        sequence
+    );
+    assert_eq!(bytes.len(), 20 + rgba.len());
+    assert_eq!(&bytes[20..], rgba);
+}
+
+/// Skip periodic refresh messages on the device side and match one pointer event.
+/// The first refresh tick may race with input, so either order is accepted.
+async fn expect_refresh_and_pointer(
+    device: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    expected: &[u8],
+) {
+    let mut saw_refresh = false;
+    let mut saw_pointer = false;
+    while !(saw_refresh && saw_pointer) {
+        let kind = read_rfb_bytes(device, 1).await[0];
+        match kind {
+            3 => {
+                let _ = read_rfb_bytes(device, 9).await;
+                saw_refresh = true;
+            }
+            4 => {
+                // First ticker refresh is two no-op KeyEvents plus a FUR.
+                let _ = read_rfb_bytes(device, 25).await;
+                saw_refresh = true;
+            }
+            5 => {
+                assert!(!saw_pointer, "unexpected extra pointer event");
+                let mut actual = vec![5];
+                actual.extend_from_slice(&read_rfb_bytes(device, 5).await);
+                assert_eq!(actual, expected);
+                saw_pointer = true;
+            }
+            other => panic!("unexpected RFB client message type {other}"),
+        }
+    }
+}
+
 async fn denied(url: &str) {
     match connect_async(url).await {
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), 401),
@@ -262,18 +372,24 @@ async fn reconnect_both_streams_after_close_device_loss_and_explicit_stop() {
                 let (id, url) = lab.start(kind).await;
                 let (mut ws, _) = connect_async(&url).await.unwrap();
                 let mut device = lab.negotiate(kind).await;
-                ws.send(Frame::Binary(b"ok".as_slice().into()))
-                    .await
-                    .unwrap();
-                let expected = if kind == "kvm" {
-                    b"ok".to_vec()
+                if kind == "kvm" {
+                    complete_rfb_handshake(&mut device, 2, 1).await;
+                    let input = [5, 1, 0, 10, 0, 20];
+                    ws.send(Frame::Binary(input.to_vec().into()))
+                        .await
+                        .unwrap();
+                    expect_refresh_and_pointer(&mut device, &input).await;
+                    device.write_all(&rfb_raw_update()).await.unwrap();
+                    let frame = ws.next().await.unwrap().unwrap().into_data();
+                    assert_relay_kvm_frame(&frame, 2, 1, 1, &[0xe0, 0, 0, 255, 0, 0xe0, 0, 255]);
                 } else {
-                    cira::build_sol_data(3, b"ok")
-                };
-                let mut buf = vec![0; expected.len()];
-                device.read_exact(&mut buf).await.unwrap();
-                assert_eq!(buf, expected);
-                if kind == "serial" {
+                    ws.send(Frame::Binary(b"ok".as_slice().into()))
+                        .await
+                        .unwrap();
+                    let expected = cira::build_sol_data(3, b"ok");
+                    let mut buf = vec![0; expected.len()];
+                    device.read_exact(&mut buf).await.unwrap();
+                    assert_eq!(buf, expected);
                     device.write_all(&[0x2a, 0, 0, 0, 0]).await.unwrap();
                     device
                         .write_all(&[
@@ -287,15 +403,12 @@ async fn reconnect_both_streams_after_close_device_loss_and_explicit_stop() {
                         device.read_exact(&mut heartbeat).await.unwrap();
                         assert_eq!(heartbeat.to_vec(), cira::build_keepalive(4));
                     }
-                } else {
-                    device.write_all(b"A").await.unwrap();
-                    device.write_all(b"BC").await.unwrap();
+                    let mut data = Vec::new();
+                    while data.len() < 3 {
+                        data.extend(ws.next().await.unwrap().unwrap().into_data());
+                    }
+                    assert_eq!(data, b"ABC");
                 }
-                let mut data = Vec::new();
-                while data.len() < 3 {
-                    data.extend(ws.next().await.unwrap().unwrap().into_data());
-                }
-                assert_eq!(data, b"ABC");
                 match end {
                     "client" => ws.close(None).await.unwrap(),
                     "device" => drop(device),
@@ -312,6 +425,64 @@ async fn reconnect_both_streams_after_close_device_loss_and_explicit_stop() {
                 denied(&url).await;
             }
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn relay_kvm_fake_cira_peer_delivers_rfb_frames_and_input_end_to_end() {
+    timeout(Duration::from_secs(15), async {
+        let lab = Lab::new(LIMIT, LIMIT).await;
+        let (_id, url) = lab.start("kvm").await;
+        let (mut ws, _) = connect_async(&url).await.unwrap();
+        let mut device = lab.negotiate("kvm").await;
+
+        // Fake CIRA peer: keepalive then a fragmented 0x41 opener.
+        device
+            .write_all(&[cira::OP_SERVER_KEEPALIVE, 0, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let opener = [cira::OP_KVM_DATA_START, 0, 0, 0, 0, 0, 0, 0];
+        device.write_all(&opener[..3]).await.unwrap();
+        device.write_all(&opener[3..]).await.unwrap();
+        complete_rfb_handshake(&mut device, 2, 1).await;
+
+        // Fragmented FramebufferUpdate must decode into one KVM1 frame.
+        let update = rfb_raw_update();
+        device.write_all(&update[..5]).await.unwrap();
+        device.write_all(&update[5..]).await.unwrap();
+        let message = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(message.is_binary());
+        assert_relay_kvm_frame(
+            &message.into_data(),
+            2,
+            1,
+            1,
+            &[0xe0, 0, 0, 255, 0, 0xe0, 0, 255],
+        );
+
+        // Client RFB input goes back to the device alongside refresh requests.
+        let input = [5, 1, 0, 10, 0, 20];
+        ws.send(Frame::Binary(input.to_vec().into()))
+            .await
+            .unwrap();
+        expect_refresh_and_pointer(&mut device, &input).await;
+
+        // A malformed RFB message ends the session instead of forwarding raw bytes.
+        device.write_all(&[0x7f]).await.unwrap();
+        let closed = timeout(Duration::from_secs(2), ws.next()).await.unwrap();
+        match closed {
+            None | Some(Ok(Frame::Close(_))) | Some(Err(_)) => {}
+            Some(Ok(other)) => panic!("unexpected frame after malformed RFB: {other:?}"),
+        }
+        lab.empty().await;
+        ws.close(None).await.ok();
+        drop(device);
     })
     .await
     .unwrap();
@@ -1019,10 +1190,7 @@ fn constant_time_eq_compares_full_digests() {
 
 #[test]
 fn validate_host_accepts_ip_and_rfc1123_and_rejects_malformed_inputs() {
-    assert_eq!(
-        validate_host("127.0.0.1").unwrap().url_host(),
-        "127.0.0.1"
-    );
+    assert_eq!(validate_host("127.0.0.1").unwrap().url_host(), "127.0.0.1");
     assert_eq!(
         validate_host("127.0.0.1").unwrap().server_name().unwrap(),
         rustls::pki_types::ServerName::IpAddress(
@@ -1048,7 +1216,13 @@ fn validate_host_accepts_ip_and_rfc1123_and_rejects_malformed_inputs() {
     assert!(validate_host("1host").is_ok());
 
     let too_long_label = "a".repeat(64);
-    let too_long_host = format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(63));
+    let too_long_host = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(63)
+    );
     for bad in [
         "",
         "127.1",
@@ -1079,7 +1253,10 @@ fn validate_host_accepts_ip_and_rfc1123_and_rejects_malformed_inputs() {
         too_long_label.as_str(),
         too_long_host.as_str(),
     ] {
-        assert!(validate_host(bad).is_err(), "expected rejection for {bad:?}");
+        assert!(
+            validate_host(bad).is_err(),
+            "expected rejection for {bad:?}"
+        );
     }
 }
 
@@ -1215,9 +1392,11 @@ async fn host_validation_blocks_ingress_and_defensive_dial_paths() {
             protocol: Protocol::Sol,
             cert_pin: Some("ab".repeat(32)),
         };
-        assert!(open_redirection(&bad_session, lab.state.redirect_port, "SOL", "s1")
-            .await
-            .is_err());
+        assert!(
+            open_redirection(&bad_session, lab.state.redirect_port, "SOL", "s1")
+                .await
+                .is_err()
+        );
     })
     .await
     .unwrap();
@@ -1444,8 +1623,16 @@ async fn serve_connection_closes_stalled_init_and_idle_h2_without_cutting_long_r
         let ws_addr = ws_listener.local_addr().unwrap();
         let ws_server = tokio::spawn(async move {
             let (tcp, peer) = ws_listener.accept().await.unwrap();
-            serve_connection(tcp, ws_app, peer, drain_rx, init_timeout, ka_interval, ka_timeout)
-                .await;
+            serve_connection(
+                tcp,
+                ws_app,
+                peer,
+                drain_rx,
+                init_timeout,
+                ka_interval,
+                ka_timeout,
+            )
+            .await;
         });
         let (mut ws, _) = connect_async(format!("ws://{ws_addr}/ws/echo"))
             .await

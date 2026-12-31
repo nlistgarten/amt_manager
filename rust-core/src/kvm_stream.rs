@@ -39,6 +39,87 @@ static SESSIONS: LazyLock<Mutex<HashMap<u64, Session>>> =
 /// Monotonic source of session handle ids.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Output produced by feeding KVM device bytes to [`KvmRfbConnection`].
+#[derive(Debug, Default)]
+pub struct KvmRfbFeed {
+    /// Outbound RFB messages to write back to the device, in order.
+    pub outbound: Vec<Vec<u8>>,
+    /// Decoded desktop snapshots completed by this input.
+    pub frames: Vec<RfbFrame>,
+}
+
+/// CIRA/RFB adapter shared by direct and relayed KVM sessions.
+///
+/// The device sends optional leading CIRA keepalives (`0x2B`) and the
+/// `0x41` data-transfer-start opener before its RFB stream. This adapter
+/// strips only those leading frames, drives [`RfbClient`] over the RFB
+/// stream, and returns both outbound RFB messages and decoded snapshots.
+/// Direct sessions and the relay therefore use one KVM wire contract.
+pub struct KvmRfbConnection {
+    rfb: RfbClient,
+    kvm_started: bool,
+    acc: Vec<u8>,
+}
+
+impl KvmRfbConnection {
+    /// Create an adapter seeded with bytes read alongside the CIRA
+    /// handshake, which may include the `0x41` opener and RFB banner.
+    #[must_use]
+    pub fn new(initial: Vec<u8>) -> Self {
+        Self {
+            rfb: RfbClient::new(),
+            kvm_started: false,
+            acc: initial,
+        }
+    }
+
+    /// Feed bytes read from the device.
+    ///
+    /// Returns outbound RFB messages to write back and any decoded desktop
+    /// snapshots. Bytes are buffered only until leading CIRA frames are
+    /// stripped; after that they go straight to [`RfbClient`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the pre-RFB buffer exceeds
+    /// [`MAX_INCOMING_BYTES`] before the RFB stream starts.
+    pub fn feed(&mut self, data: &[u8]) -> Result<KvmRfbFeed, &'static str> {
+        if !self.kvm_started {
+            if self.acc.len().saturating_add(data.len()) > MAX_INCOMING_BYTES {
+                return Err("pre-RFB buffer saturated");
+            }
+            self.acc.extend_from_slice(data);
+            if !strip_leading_cira(&mut self.acc, &mut self.kvm_started) || self.acc.is_empty() {
+                return Ok(KvmRfbFeed::default());
+            }
+            let pending = std::mem::take(&mut self.acc);
+            return Ok(self.push_rfb(&pending));
+        }
+        Ok(self.push_rfb(data))
+    }
+
+    /// Build the periodic refresh message for the device, if streaming.
+    #[must_use]
+    pub fn poll_refresh(&mut self) -> Option<Vec<u8>> {
+        self.rfb.poll_refresh()
+    }
+
+    /// Whether the RFB state machine hit a protocol error or was stopped.
+    #[must_use]
+    pub fn is_dead(&self) -> bool {
+        self.rfb.is_dead()
+    }
+
+    fn push_rfb(&mut self, data: &[u8]) -> KvmRfbFeed {
+        let outbound = self.rfb.feed(data);
+        let mut frames = Vec::new();
+        while let Some(frame) = self.rfb.next_frame() {
+            frames.push(frame);
+        }
+        KvmRfbFeed { outbound, frames }
+    }
+}
+
 /// One open KVM session as seen by FFI callers.
 pub struct Session {
     /// Decoded desktop snapshots produced by the pump's RFB client.
@@ -182,34 +263,17 @@ async fn pump<R, W>(
     write_half: &mut W,
     rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
     frames: &Mutex<VecDeque<RfbFrame>>,
-    mut initial: Vec<u8>,
+    initial: Vec<u8>,
 ) where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut rfb = RfbClient::new();
-    // Bytes that arrived alongside the handshake may still carry CIRA frames
-    // (e.g. the `0x41` data-transfer-start opener whose trailing bytes are
-    // the first RFB data). Strip only leading CIRA frames until RFB starts;
-    // once raw RFB begins, bytes equal to 0x41 or 0x2B are video payload.
-    let mut kvm_started = false;
-    let mut acc: Vec<u8> = std::mem::take(&mut initial);
+    let mut connection = KvmRfbConnection::new(initial);
     let mut buf = [0u8; 16384];
 
-    // Drain whatever we already have through the RFB state machine.
-    if strip_leading_cira(&mut acc, &mut kvm_started) && !acc.is_empty() && !rfb.is_dead() {
-        let messages = rfb.feed(&acc);
-        acc.clear();
-        for message in messages {
-            if write_half.write_all(&message).await.is_err() {
-                log::warn!("KVM: failed to send RFB negotiation message");
-                return;
-            }
-        }
-        collect_frames(&mut rfb, frames);
-    }
-    if rfb.is_dead() {
-        log::info!("KVM: RFB session ended");
+    // Drain whatever arrived alongside the handshake through the shared
+    // CIRA/RFB adapter before waiting on the socket.
+    if !apply_feed(&mut connection, &[], write_half, frames).await {
         return;
     }
 
@@ -234,40 +298,7 @@ async fn pump<R, W>(
                         return;
                     }
                     Ok(n) => {
-                        if kvm_started {
-                            if !rfb.is_dead() {
-                                let messages = rfb.feed(&buf[..n]);
-                                for message in messages {
-                                    if write_half.write_all(&message).await.is_err() {
-                                        log::warn!("KVM: failed to send RFB negotiation message");
-                                        return;
-                                    }
-                                }
-                                collect_frames(&mut rfb, frames);
-                            }
-                        } else {
-                            if acc.len().saturating_add(n) > MAX_INCOMING_BYTES {
-                                log::warn!("KVM: pre-RFB buffer saturated; closing");
-                                return;
-                            }
-                            acc.extend_from_slice(&buf[..n]);
-                            if strip_leading_cira(&mut acc, &mut kvm_started)
-                                && !acc.is_empty()
-                                && !rfb.is_dead()
-                            {
-                                let messages = rfb.feed(&acc);
-                                acc.clear();
-                                for message in messages {
-                                    if write_half.write_all(&message).await.is_err() {
-                                        log::warn!("KVM: failed to send RFB negotiation message");
-                                        return;
-                                    }
-                                }
-                                collect_frames(&mut rfb, frames);
-                            }
-                        }
-                        if rfb.is_dead() {
-                            log::info!("KVM: RFB session ended");
+                        if !apply_feed(&mut connection, &buf[..n], write_half, frames).await {
                             return;
                         }
                     }
@@ -283,7 +314,7 @@ async fn pump<R, W>(
                 }
             }
             _ = refresh_ticker.tick() => {
-                if let Some(msg) = rfb.poll_refresh() {
+                if let Some(msg) = connection.poll_refresh() {
                     if write_half.write_all(&msg).await.is_err() {
                         log::warn!("KVM: failed to send refresh request");
                         return;
@@ -294,14 +325,40 @@ async fn pump<R, W>(
     }
 }
 
-/// Move any completed frame snapshot from the RFB client into the queue.
-fn collect_frames(rfb: &mut RfbClient, frames: &Mutex<VecDeque<RfbFrame>>) {
-    while let Some(frame) = rfb.next_frame() {
+/// Feed device bytes through the shared adapter and flush its output.
+async fn apply_feed<W>(
+    connection: &mut KvmRfbConnection,
+    data: &[u8],
+    write_half: &mut W,
+    frames: &Mutex<VecDeque<RfbFrame>>,
+) -> bool
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let feed = match connection.feed(data) {
+        Ok(feed) => feed,
+        Err(err) => {
+            log::warn!("KVM: {err}; closing");
+            return false;
+        }
+    };
+    for message in feed.outbound {
+        if write_half.write_all(&message).await.is_err() {
+            log::warn!("KVM: failed to send RFB negotiation message");
+            return false;
+        }
+    }
+    for frame in feed.frames {
         let mut queue = frames.lock().expect("KVM frames lock poisoned");
         if queue.len() < 4 {
             queue.push_back(frame);
         }
     }
+    if connection.is_dead() {
+        log::info!("KVM: RFB session ended");
+        return false;
+    }
+    true
 }
 
 /// Strip leading CIRA server frames before the raw RFB stream begins.
@@ -506,5 +563,92 @@ mod tests {
         assert!(strip_leading_cira(&mut split, &mut started2));
         assert!(started2);
         assert_eq!(split, b"RFB 003.008\n");
+    }
+
+    #[test]
+    fn shared_connection_strips_cira_and_decodes_rfb_frame() {
+        let keepalive = [crate::cira::OP_SERVER_KEEPALIVE, 0, 0, 0, 0, 0, 0, 0];
+        let opener = [crate::cira::OP_KVM_DATA_START, 0, 0, 0, 0, 0, 0, 0];
+        let mut initial = keepalive.to_vec();
+        initial.extend_from_slice(&opener[..3]);
+        let mut connection = KvmRfbConnection::new(initial);
+
+        // Partial CIRA headers stay buffered without reaching RFB.
+        let feed = connection.feed(&[]).unwrap();
+        assert_eq!(feed.outbound, Vec::<Vec<u8>>::new());
+        assert_eq!(feed.frames.len(), 0);
+        let feed = connection.feed(&opener[3..]).unwrap();
+        assert_eq!(feed.outbound, Vec::<Vec<u8>>::new());
+        assert_eq!(feed.frames.len(), 0);
+
+        // The RFB banner may arrive split across reads.
+        let feed = connection.feed(b"RFB 003.").unwrap();
+        assert_eq!(feed.outbound, Vec::<Vec<u8>>::new());
+        let feed = connection.feed(b"008\n").unwrap();
+        assert_eq!(feed.outbound, vec![b"RFB 003.008\n".to_vec()]);
+
+        // Security types (None + unknown), SecurityResult, then ServerInit.
+        let feed = connection.feed(&[2, 1, 128]).unwrap();
+        assert_eq!(feed.outbound, vec![vec![1]]);
+        let feed = connection.feed(&[0, 0, 0, 0]).unwrap();
+        assert_eq!(feed.outbound, vec![vec![1]]);
+        let server_init = [
+            &[0, 2, 0, 1][..],
+            &[8, 8, 0, 1][..],
+            &7u16.to_be_bytes()[..],
+            &7u16.to_be_bytes()[..],
+            &3u16.to_be_bytes()[..],
+            &[5, 2, 0, 0, 0, 0, 0, 0, 0, 0][..],
+        ]
+        .concat();
+        let feed = connection.feed(&server_init).unwrap();
+        assert_eq!(feed.outbound.len(), 3, "SetEncodings, SetPixelFormat, FUR");
+        assert_eq!(feed.outbound[0].len(), 16);
+        assert_eq!(feed.outbound[1].len(), 20);
+        assert_eq!(feed.outbound[2].len(), 10);
+        assert_eq!(feed.frames.len(), 0);
+
+        // One 2x1 RAW tile with RGB332 red and green pixels.
+        let mut update = vec![0u8, 0, 0, 1];
+        update.extend_from_slice(&[0, 0, 0, 0, 0, 2, 0, 1]);
+        update.extend_from_slice(&[0, 0, 0, 0]);
+        update.extend_from_slice(&[0xe0, 0x1c]);
+        let feed = connection.feed(&update).unwrap();
+        assert_eq!(feed.frames.len(), 1);
+        let frame = &feed.frames[0];
+        assert_eq!((frame.width, frame.height), (2, 1));
+        assert_eq!(frame.sequence, 1);
+        assert_eq!(frame.rgba, vec![0xe0, 0, 0, 0xff, 0, 0xe0, 0, 0xff]);
+        assert_eq!(feed.outbound.len(), 1, "automatic incremental refresh");
+        assert_eq!(feed.outbound[0].len(), 10);
+        assert!(!connection.is_dead());
+        assert!(connection.poll_refresh().is_some());
+    }
+
+    #[test]
+    fn shared_connection_caps_pre_rfb_buffer_and_rejects_protocol_errors() {
+        let mut connection = KvmRfbConnection::new(Vec::new());
+        connection.acc.resize(MAX_INCOMING_BYTES, 0);
+        let error = connection.feed(&[0]).unwrap_err();
+        assert!(error.contains("saturated"));
+
+        let mut connection = KvmRfbConnection::new(b"RFB 003.008\n".to_vec());
+        let feed = connection.feed(&[]).unwrap();
+        assert!(!connection.is_dead());
+        assert_eq!(feed.outbound.len(), 1);
+        connection.feed(&[2, 1, 128]).unwrap();
+        connection.feed(&[0, 0, 0, 0]).unwrap();
+        let server_init = [
+            &[0, 2, 0, 1][..],
+            &[8, 8, 0, 1][..],
+            &7u16.to_be_bytes()[..],
+            &7u16.to_be_bytes()[..],
+            &3u16.to_be_bytes()[..],
+            &[5, 2, 0, 0, 0, 0, 0, 0, 0, 0][..],
+        ]
+        .concat();
+        connection.feed(&server_init).unwrap();
+        connection.feed(&[0x7f]).unwrap();
+        assert!(connection.is_dead());
     }
 }

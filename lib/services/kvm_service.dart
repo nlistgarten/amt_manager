@@ -9,24 +9,20 @@ import '../models/kvm_session.dart';
 
 import 'h264_decoder_service.dart';
 import 'recovery.dart';
+import 'relay_kvm_frame.dart';
 import 'relay_trust.dart';
-import 'rud_parser.dart';
 import 'storage_service.dart';
 
 /// Service for managing one direct or relayed KVM session
 class KvmService {
   WebSocketChannel? _wsChannel;
   String? _sessionId;
-  final _frameController = StreamController<RudFrame>.broadcast();
   final RelayTrust _relay;
   final StorageService _storage;
 
-  KvmService(
-      {RelayTrust? relay, StorageService? storage, H264DecoderService? decoder})
-      : _decoder = decoder ?? H264DecoderService(),
-        _relay = relay ?? RelayTrust.instance,
+  KvmService({RelayTrust? relay, StorageService? storage})
+      : _relay = relay ?? RelayTrust.instance,
         _storage = storage ?? StorageService();
-  final RudParser _parser = RudParser();
   StreamSubscription<dynamic>? _subscription;
 
   /// Handle of the direct CIRA KVM session, or null when running in relay
@@ -41,40 +37,19 @@ class KvmService {
   /// Polls the Rust-side KVM pump while a direct session is open.
   Timer? _pollTimer;
 
-  /// H.264 decoder backed by the Rust core (openh264). Used by the relay
-  /// path only; the direct path decodes RFB tiles inside the Rust core.
-  final H264DecoderService _decoder;
-
-  /// Unified stream of rendered pictures for [KvmVideoView]. Direct (RFB)
-  /// sessions push decoded snapshots here from the poll timer; relay
-  /// sessions pipe the H.264 decoder output into it.
+  /// Stream of rendered pictures for [KvmVideoView]. Direct sessions push
+  /// RFB snapshots decoded by the Rust pump; relay sessions push RGBA frames
+  /// decoded from the documented relay binary frame format.
   final _pictureController = StreamController<DecodedPicture>.broadcast();
 
-  /// Subscription piping relay-mode H.264 pictures into [_pictureController].
-  StreamSubscription<DecodedPicture>? _decoderSubscription;
+  /// Number of desktop snapshots delivered for the current session.
+  int _frameCount = 0;
 
-  /// Number of RFB desktop snapshots delivered on the direct path.
-  int _rfbFrameCount = 0;
-
-  /// Stream of parsed AMT RUD video frames from the device (relay path).
-  Stream<RudFrame> get videoFrames => _frameController.stream;
-
-  /// Stream of decoded pictures ready for rendering, from either the direct
-  /// RFB path or the relay H.264 path.
+  /// Stream of decoded pictures ready for rendering on either path.
   Stream<DecodedPicture> get decodedFrames => _pictureController.stream;
 
-  /// The active decode session, or null when H.264 decoding is unavailable.
-  H264DecoderService? get decoder => _decoder.isOpen ? _decoder : null;
-
-  /// Whether H.264 decoding is active for the current session.
-  bool get decodingActive => _decoder.isOpen;
-  bool get statsOnly => _wsChannel != null && !_decoder.isOpen;
-
-  /// Raw statistics about the incoming stream, for UI display.
-  int get frameCount =>
-      _directSessionId != null ? _rfbFrameCount : _parser.frameCount;
-  int get keyframeCount => _parser.keyframeCount;
-  int get resyncCount => _parser.resyncCount;
+  /// Number of decoded frames delivered for the current session.
+  int get frameCount => _frameCount;
 
   /// Start a KVM session directly against the device's CIRA redirection
   /// port (desktop mode; no relay involved).
@@ -99,11 +74,11 @@ class KvmService {
 
     _directSessionId = sessionId;
     _sessionId = 'direct-$deviceId';
-    _rfbFrameCount = 0;
+    _frameCount = 0;
 
     // Poll the Rust-side KVM pump for decoded RFB snapshots and disconnects.
-    // The Rust core already runs the full RFB conversation and decodes tiles
-    // into RGBA frames, so no RudParser/H.264 stage is involved here.
+    // The Rust core runs the full CIRA/RFB conversation and decodes tiles
+    // into RGBA frames.
     _pollTimer = Timer.periodic(const Duration(milliseconds: 30), (_) {
       final id = _directSessionId;
       if (id == null) return;
@@ -114,7 +89,7 @@ class KvmService {
         }
         final frames = bridge.kvmRead(sessionId: id);
         for (final frame in frames) {
-          _rfbFrameCount++;
+          _frameCount++;
           if (_pictureController.isClosed) continue;
           _pictureController.add(DecodedPicture(
             width: frame.width,
@@ -167,36 +142,22 @@ class KvmService {
       queryParameters: wsTarget.queryParameters,
     );
     _wsChannel = await _relay.connectWebSocket(wsUri);
-    _parser.reset();
+    _frameCount = 0;
 
-    // Open the Rust-side H.264 decode session when the native library is
-    // available; otherwise the UI falls back to stats-only display. Pipe
-    // decoded pictures into the unified render stream either way.
-    _decoder.open();
-    _decoderSubscription = _decoder.frames.listen((picture) {
-      if (!_pictureController.isClosed) {
-        _pictureController.add(picture);
-      }
-    }, onDone: () {
-      // A failed decoder ends the picture stream. Keep receiving relay
-      // statistics until the operator disconnects.
-      _decoderSubscription = null;
-      if (statsOnly) unawaited(_pictureController.close());
-    });
-
-    // Listen for incoming video data and parse AMT RUD framing so the UI
-    // receives whole frames instead of arbitrary tunnel chunks.
+    // The relay speaks the same CIRA/RFB contract as direct KVM and sends
+    // decoded RGBA snapshots as binary KVM1 frames. Malformed frames end the
+    // session instead of feeding bytes to a decoder.
     _subscription = _wsChannel!.stream.listen(
       (message) {
-        if (message is List<int>) {
-          for (final frame in _parser.feed(message)) {
-            if (!_frameController.isClosed) {
-              _frameController.add(frame);
-            }
-            if (_decoder.isOpen) {
-              _decoder.feed(frame.payload);
-            }
-          }
+        if (message is! List<int>) return;
+        final picture = RelayKvmFrame.decode(message);
+        if (picture == null) {
+          _disconnected();
+          return;
+        }
+        _frameCount++;
+        if (!_pictureController.isClosed) {
+          _pictureController.add(picture);
         }
       },
       onError: (Object _) => _disconnected(),
@@ -244,14 +205,12 @@ class KvmService {
     final id = _sessionId;
     final subscription = _subscription;
     final channel = _wsChannel;
-    final decoderSubscription = _decoderSubscription;
     final stopUri = _stopUri;
     final headers = _headers;
     _relayClient = null;
     _sessionId = null;
     _subscription = null;
     _wsChannel = null;
-    _decoderSubscription = null;
     _stopUri = null;
     _headers = null;
     if (direct != null) {
@@ -279,11 +238,6 @@ class KvmService {
       }
     } finally {
       client?.close();
-      await decoderSubscription?.cancel();
-      await _decoder.close();
-      if (!_frameController.isClosed) {
-        await _frameController.close();
-      }
       if (!_pictureController.isClosed) {
         await _pictureController.close();
       }

@@ -26,7 +26,7 @@ Open **KVM → Start KVM**. Sessions begin in **View only** with local input for
 - **Fullscreen** fills the app window. Escape, Back or the exit icon restores the controls.
 - **Reconnect** closes the session and requests a new one for the same target. **Stop** ends it and leaves the viewer open. A [power action](power.md) may interrupt video.
 
-If the relay shows statistics without a picture, check that the native H.264 decoder loaded. For input practice, use the [offline desktop](demo.md).
+If the relay shows no picture, verify that the relay and app versions match and check both logs for KVM connection or frame errors. Direct and relay sessions use the same CIRA/RFB contract; the relay sends decoded RGBA snapshots. For input practice, use the [offline desktop](demo.md).
 
 ## Serial and virtual media
 

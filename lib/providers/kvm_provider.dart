@@ -9,7 +9,7 @@ import '../services/storage_service.dart';
 import '../widgets/kvm_video_view.dart';
 import '../widgets/power_dialog.dart';
 
-/// Each attempt owns a fresh transport, decoder and frame subscriptions.
+/// Each attempt owns a fresh transport and frame subscriptions.
 final kvmFactoryProvider =
     Provider<KvmConnection Function()>((ref) => _LiveKvm.new);
 final kvmPowerProvider = Provider((ref) => AmtService().powerAction);

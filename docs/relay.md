@@ -73,6 +73,22 @@ For an operator identity, set `RELAY_TLS_CERT` to a PEM file with the leaf first
 2. Stop the relay, replace both files, then restart. For a new self-signed identity, move the old pair to protected backup before starting. A previously pinned client should reject the replacement.
 3. After verification, open **Settings → Pinned certificates**. Choose **Remove relay pin** for that host and port, confirm, then reconnect. Compare the new fingerprint before accepting. Device pins remain separate. If the fingerprint differs unexpectedly, stop and investigate.
 
+## KVM WebSocket stream
+
+KVM sessions use the same pinned CIRA/RFB contract as direct sessions. The relay strips leading CIRA framing (`0x2b` keepalives and the `0x41` data-transfer-start opener), drives the RFB 3.8 exchange with the controller, and writes RFB negotiation and refresh messages back to the device. Raw CIRA or AMT RUD bytes are not sent to clients.
+
+Relay-to-client WebSocket binary messages are one decoded desktop snapshot each, using big-endian integers:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | ASCII magic `KVM1` (`0x4b 0x56 0x4d 0x31`) |
+| 4 | 4 | `u32` width in pixels |
+| 8 | 4 | `u32` height in pixels |
+| 12 | 8 | `u64` frame sequence |
+| 20 | width * height * 4 | row-major RGBA8888 pixels |
+
+Client-to-relay binary messages are raw RFB keyboard and pointer messages and are forwarded to the device unchanged. Other WebSocket messages are ignored. The 1 MiB incoming frame limit below applies to client messages; outgoing decoded snapshots can be larger at high resolutions.
+
 ## Capacity and backpressure
 
 Limits apply across clients of one relay. Each row shares one fixed 60-second window. The API checks authentication before charging an authorized route. GET, DELETE and WebSocket upgrades take no request body.

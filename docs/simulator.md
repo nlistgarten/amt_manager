@@ -44,9 +44,11 @@ process, subnet, relay token, keychain or AMT machine is needed.
 The API fixture runs the real router over HTTP on an ephemeral loopback port.
 It substitutes discovery results and a synthetic Digest/SOAP peer, including
 the app's power and virtual media requests. The redirection peer negotiates
-CIRA over pinned TLS and exchanges test bytes for KVM and serial. These
-checks cover wire formats, ticket use and teardown. They cannot establish
-whether firmware accepts a command, displays video or mounts media.
+CIRA over pinned TLS; for KVM it speaks RFB 3.8 through `ServerInit` and a
+framebuffer update to verify the relay's decoded frame and input path, while
+serial exchanges test bytes. These checks cover wire formats, ticket use and
+teardown. They cannot establish whether firmware accepts a command, displays
+video or mounts media.
 
 On Unix a separate test launches the TLS binary with background discovery off,
 uses SIGTERM, restarts it and checks that malformed state prevents startup.
@@ -69,6 +71,7 @@ suite. Never approve a replacement based only on what a remote peer presents.
 
 Run `cargo test --locked --manifest-path rust-core/Cargo.toml` for the direct
 SOL pump, including partial and coalesced messages, keepalive, cancellation
-and device loss. The relay suite covers repeated full KVM and SOL negotiations
-and fresh WebSocket grants. Firmware-specific timing, keyboard layouts, video
+and device loss, plus the shared CIRA/RFB adapter. The relay suite covers
+repeated full KVM RFB and SOL negotiations, decoded RGBA relay frames and
+fresh WebSocket grants. Firmware-specific timing, keyboard layouts, video
 encoding, consent prompts and device certificate renewal still need a lab host.

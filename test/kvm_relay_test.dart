@@ -16,16 +16,21 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
-class _FailedDecoder implements H264Backend {
-  int closes = 0;
-  @override
-  BigInt open() => BigInt.one;
-  @override
-  bool feed(BigInt id, Uint8List payload) => true;
-  @override
-  DecodedPicture? nextFrame(BigInt id) => throw StateError('decoder closed');
-  @override
-  void close(BigInt id) => closes++;
+Uint8List relayFrame({
+  int width = 2,
+  int height = 1,
+  int sequence = 7,
+  List<int>? rgba,
+}) {
+  final pixels = rgba ?? const [0xe0, 0, 0, 255, 0, 0xe0, 0, 255];
+  final frame = Uint8List(20 + pixels.length);
+  frame.setRange(0, 4, [0x4b, 0x56, 0x4d, 0x31]);
+  final header = ByteData.sublistView(frame);
+  header.setUint32(4, width);
+  header.setUint32(8, height);
+  header.setUint64(12, sequence);
+  frame.setRange(20, frame.length, pixels);
+  return frame;
 }
 
 class _Devices extends DevicesNotifier {
@@ -185,33 +190,40 @@ void main() {
     ]);
   });
 
-  testWidgets('polling failure moves the relay display to statistics only',
+  testWidgets('relay renders documented RGBA frames and rejects legacy bytes',
       (tester) async {
     final relay = _Relay();
-    final backend = _FailedDecoder();
-    final service = KvmService(
-        relay: relay,
-        storage: _Storage(),
-        decoder: H264DecoderService(backend: backend));
+    final service = KvmService(relay: relay, storage: _Storage());
+    final pictures = <DecodedPicture>[];
+    service.decodedFrames.listen(pictures.add);
+    var disconnects = 0;
+    service.onDisconnected = () => disconnects++;
     await service.startSession('d1', 'https://relay.example');
     await tester.pumpWidget(MaterialApp(
         home: KvmVideoView(service: service, desktop: (_, image) => image)));
-    expect(service.decodingActive, isTrue);
     expect(find.text('Waiting for video…'), findsOneWidget);
-    relay.socket.incoming.add([0x81, 0, 0, 1, 0]);
+    relay.socket.incoming.add(relayFrame(sequence: 42));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 33));
     await tester.pump();
-    expect(service.statsOnly, isTrue);
-    expect(service.decoder, isNull);
-    expect(find.text('Video decoding is unavailable on this client.'),
-        findsOneWidget);
+    expect(service.frameCount, 1);
+    expect(pictures, hasLength(1));
+    expect(pictures.single.width, 2);
+    expect(pictures.single.height, 1);
+    expect(pictures.single.sequence, 42);
+    expect(pictures.single.rgba,
+        [0xe0, 0, 0, 255, 0, 0xe0, 0, 255]);
+    expect(find.text('Frame 1 · 2x1 · 8 bytes'), findsOneWidget);
+    // Old AMT RUD bytes are no longer a valid relay-to-client frame.
     relay.socket.incoming.add([0x81, 0, 0, 1, 0]);
     await tester.pump();
-    expect(service.frameCount, 2);
+    expect(disconnects, 1);
+    expect(service.frameCount, 1);
     await tester.pumpWidget(const SizedBox());
-    await service.stopSession();
-    expect(backend.closes, 1);
+    // Stream cancellation needs the real event loop inside testWidgets.
+    await tester.runAsync(service.stopSession);
+    expect(relay.socket.sink.closed, isTrue);
+    expect(relay.requests, ['/api/kvm/start', '/api/kvm/stop']);
   });
 
   test('relay input and remote close use the same session', () async {
@@ -272,8 +284,8 @@ void main() {
     await expectLater(service.stopSession(), throwsStateError);
     expect(throwingChannel.sink.closed, isTrue);
     expect(relay.requests, ['/api/kvm/start', '/api/kvm/stop']);
-    // Late RUD frame after _frameController is closed must not throw.
-    throwingChannel.lastOnData?.call([0x80, 0x00, 0x00, 0x01, 0x42]);
+    // A late frame after the picture stream was closed must not throw.
+    throwingChannel.lastOnData?.call(relayFrame());
   });
 
   testWidgets('startSession times out hanging start POST after 20s',

@@ -4,7 +4,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../services/h264_decoder_service.dart';
 import '../services/kvm_service.dart';
-import '../services/rud_parser.dart';
 
 /// Use the dimensions of the displayed frame on both direct and relay paths.
 class KvmVideoView extends StatefulWidget {
@@ -26,9 +25,9 @@ class _KvmVideoViewState extends State<KvmVideoView> {
   void initState() {
     super.initState();
     _sub = widget.service.decodedFrames.listen(_onFrame, onDone: () {
-      if (!mounted || !widget.service.statsOnly) return;
-      // Discard an outstanding conversion too. A stale desktop must not
-      // appear interactive while only stream statistics remain available.
+      if (!mounted) return;
+      // Discard an outstanding conversion too so a closed session cannot
+      // leave a stale desktop visible.
       _shown = _received;
       _image?.dispose();
       setState(() => _image = null);
@@ -67,10 +66,7 @@ class _KvmVideoViewState extends State<KvmVideoView> {
             RawImage(image: image, filterQuality: FilterQuality.low))
       else
         Center(
-            child: Text(
-                service.statsOnly
-                    ? 'Video decoding is unavailable on this client.'
-                    : 'Waiting for video…',
+            child: Text('Waiting for video…',
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.white70))),
       Positioned(
@@ -78,8 +74,8 @@ class _KvmVideoViewState extends State<KvmVideoView> {
           bottom: 8,
           right: 8,
           child: IgnorePointer(
-              child: StreamBuilder<RudFrame>(
-            stream: service.videoFrames,
+              child: StreamBuilder<DecodedPicture>(
+            stream: service.decodedFrames,
             builder: (context, snapshot) {
               final frame = snapshot.data;
               if (frame == null) return const SizedBox.shrink();
@@ -90,8 +86,9 @@ class _KvmVideoViewState extends State<KvmVideoView> {
                       child: Padding(
                           padding: const EdgeInsets.all(5),
                           child: Text(
-                              'Frame ${service.frameCount} · ${frame.payload.length} bytes · '
-                              '${service.keyframeCount} keyframes · ${service.resyncCount} resyncs',
+                              'Frame ${service.frameCount} · '
+                              '${frame.width}x${frame.height} · '
+                              '${frame.rgba.length} bytes',
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
                                   color: Colors.white70, fontSize: 12)))));

@@ -138,8 +138,7 @@ class _KvmScreenState extends ConsumerState<KvmScreen>
   }
 
   Widget _display(KvmConnection session) => session.display((pixels, image) {
-        // Keep input disabled until a frame is visible. Some relay clients can
-        // receive stream statistics without being able to decode a desktop.
+        // Keep input disabled until a frame is visible.
         if (!_hasVideo) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!_leaving && session == _connection && !_hasVideo) {

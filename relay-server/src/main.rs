@@ -11,7 +11,9 @@ mod identity;
 mod limits;
 mod sessions;
 use amt_manager_core::cira::{self, Protocol, ServerMessage};
+use amt_manager_core::kvm_stream::{KvmRfbConnection, KvmRfbFeed};
 use amt_manager_core::power::{self, Caller};
+use amt_manager_core::rfb::RfbFrame;
 use amt_manager_core::wsman::{self, AmtWsmanClient, SoapRequest};
 use axum::{
     extract::{
@@ -1819,11 +1821,83 @@ fn attach(
         .into_response()
 }
 
+/// Magic prefix for relay-to-client KVM frames: `KVM1` followed by a big-endian
+/// `u32` width, `u32` height, `u64` sequence, then row-major RGBA bytes.
+const RELAY_KVM_FRAME_MAGIC: &[u8; 4] = b"KVM1";
+/// Header length (`KVM1` + width + height + sequence) before RGBA pixels.
+const RELAY_KVM_FRAME_HEADER: usize = 20;
+
+fn encode_kvm_frame(frame: &RfbFrame) -> Vec<u8> {
+    let mut message = Vec::with_capacity(RELAY_KVM_FRAME_HEADER + frame.rgba.len());
+    message.extend_from_slice(RELAY_KVM_FRAME_MAGIC);
+    message.extend_from_slice(&frame.width.to_be_bytes());
+    message.extend_from_slice(&frame.height.to_be_bytes());
+    message.extend_from_slice(&frame.sequence.to_be_bytes());
+    message.extend_from_slice(&frame.rgba);
+    message
+}
+
+async fn forward_kvm_feed<W, S>(
+    feed: KvmRfbFeed,
+    device_write: &mut W,
+    client_ws: &mut S,
+    session_id: &str,
+) -> bool
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    S: futures_util::Sink<Message> + Unpin,
+{
+    for message in feed.outbound {
+        if let Err(err) = device_write.write_all(&message).await {
+            tracing::warn!("KVM {session_id}: failed to send RFB message: {err}");
+            return false;
+        }
+    }
+    for frame in feed.frames {
+        let message = encode_kvm_frame(&frame);
+        if client_ws
+            .send(Message::Binary(message.into()))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+async fn handle_kvm_device_bytes<W, S>(
+    rfb: &mut KvmRfbConnection,
+    data: &[u8],
+    device_write: &mut W,
+    client_ws: &mut S,
+    session_id: &str,
+) -> bool
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let feed = match rfb.feed(data) {
+        Ok(feed) => feed,
+        Err(err) => {
+            tracing::warn!("KVM {session_id}: {err}; closing");
+            return false;
+        }
+    };
+    if !forward_kvm_feed(feed, device_write, client_ws, session_id).await {
+        return false;
+    }
+    if rfb.is_dead() {
+        tracing::info!("KVM {session_id}: RFB session ended");
+        return false;
+    }
+    true
+}
+
 async fn handle_kvm_ws(socket: WebSocket, session: KvmSessionState, session_id: &str, port: u16) {
-    // Open the CIRA redirection connection and run the handshake. After the
-    // 0x41 data-transfer-start reply, KVM traffic is raw in both directions.
-    // Pinned devices use TLS on port 16995 with strict fingerprint
-    // enforcement; unpinned devices are rejected.
+    // Open the CIRA redirection connection and run the handshake. Pinned
+    // devices use TLS on port 16995 with strict fingerprint enforcement;
+    // unpinned devices are rejected.
     let conn = match open_redirection(&session, port, "KVM", session_id).await {
         Ok(c) => c,
         Err(err) => {
@@ -1836,49 +1910,75 @@ async fn handle_kvm_ws(socket: WebSocket, session: KvmSessionState, session_id: 
     let (mut device_read, mut device_write) = tokio::io::split(conn.stream);
     let (mut client_ws, mut client_rx) = socket.split();
 
-    // Device → client: forward everything after the 0x41 opener as-is. The
-    // Dart client parses AMT RUD framing itself, so chunk boundaries do not
-    // matter.
-    let downlink = async {
-        // Bytes that arrived alongside the handshake replies.
-        if !redir.buffered.is_empty() {
-            let tail = std::mem::take(&mut redir.buffered);
-            if client_ws.send(Message::Binary(tail.into())).await.is_err() {
-                return;
-            }
-        }
-        let mut buf = [0u8; 4096];
-        loop {
-            match device_read.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if client_ws
-                        .send(Message::Binary(buf[..n].to_vec().into()))
+    // Shared CIRA/RFB adapter: strips the leading CIRA keepalives/0x41 opener
+    // exactly like direct KVM, writes RFB negotiation and refresh messages
+    // back to the device, and emits decoded RGBA snapshots to the client in
+    // the documented KVM1 WebSocket frame format. No raw CIRA or RUD bytes
+    // cross the WebSocket.
+    let mut rfb = KvmRfbConnection::new(std::mem::take(&mut redir.buffered));
+    if !handle_kvm_device_bytes(&mut rfb, &[], &mut device_write, &mut client_ws, session_id).await
+    {
+        return;
+    }
+
+    let mut buf = [0u8; 16384];
+    let mut refresh_ticker = tokio::time::interval(Duration::from_secs(1));
+    refresh_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            read = device_read.read(&mut buf) => {
+                match read {
+                    Ok(0) => {
+                        tracing::info!("KVM {session_id}: device closed the redirection connection");
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!("KVM {session_id}: device read failed: {err}");
+                        break;
+                    }
+                    Ok(n) => {
+                        if !handle_kvm_device_bytes(
+                            &mut rfb,
+                            &buf[..n],
+                            &mut device_write,
+                            &mut client_ws,
+                            session_id,
+                        )
                         .await
-                        .is_err()
-                    {
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            msg = client_rx.next() => {
+                match msg {
+                    Some(Ok(Message::Binary(data))) => {
+                        // Client input is RFB keyboard/pointer messages; forward
+                        // the bytes untouched to the device.
+                        if let Err(err) = device_write.write_all(&data).await {
+                            tracing::warn!("KVM {session_id}: failed to send input event: {err}");
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(err)) => {
+                        tracing::warn!("KVM {session_id}: WebSocket error: {err}");
+                        break;
+                    }
+                }
+            }
+            _ = refresh_ticker.tick() => {
+                if let Some(message) = rfb.poll_refresh() {
+                    if let Err(err) = device_write.write_all(&message).await {
+                        tracing::warn!("KVM {session_id}: failed to send refresh request: {err}");
                         break;
                     }
                 }
             }
         }
-    };
-
-    // Client → device: KVM input events are forwarded raw (matching the
-    // original client, which only frames SOL traffic with 0x28).
-    let uplink = async {
-        while let Some(Ok(msg)) = client_rx.next().await {
-            match msg {
-                Message::Binary(data) if device_write.write_all(&data).await.is_err() => break,
-                Message::Close(_) => break,
-                _ => {}
-            }
-        }
-    };
-
-    tokio::select! {
-        _ = downlink => {},
-        _ = uplink => {},
     }
 
     tracing::info!("KVM WebSocket disconnected for session {session_id}");
