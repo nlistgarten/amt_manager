@@ -59,7 +59,7 @@ mod native_keyring {
         ))]
         {
             keyring_core::set_default_store(store);
-            return Ok(());
+            Ok(())
         }
         #[cfg(not(any(
             target_os = "macos",
