@@ -20,7 +20,7 @@ anyhow = "1"
 # AMT protocol library (WS-MAN Digest client, RMCP discovery)
 amt_manager-core = { path = "../rust-core" }
 aes-gcm = { version = "0.10", features = ["std"] }
-base64 = "0.22"
+base64 = "0.23"
 hex = "0.4"
 rand = "0.10"
 
