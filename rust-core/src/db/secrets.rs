@@ -52,7 +52,10 @@ mod native_keyring {
             target_os = "macos",
             target_os = "ios",
             target_os = "windows",
-            all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))
+            all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            )
         ))]
         {
             keyring_core::set_default_store(store);
@@ -62,7 +65,10 @@ mod native_keyring {
             target_os = "macos",
             target_os = "ios",
             target_os = "windows",
-            all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))
+            all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            )
         )))]
         Err(Error::Invalid(
             "platform".to_string(),
