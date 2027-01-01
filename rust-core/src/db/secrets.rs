@@ -12,12 +12,84 @@
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 #[cfg(not(target_os = "android"))]
-use keyring::Entry;
+use native_keyring::{self as keyring, Entry};
 use rand::random;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
+
+/// Native credential-store wiring replacing the previous `keyring` facade.
+///
+/// Mirrors keyring 4's v1 store selection (Keychain on macOS, Windows
+/// Credential Manager on Windows) with two deliberate differences: iOS uses
+/// the Protected Data store like keyring 3's iOS backend did, and Linux plus
+/// other *nix use the actively maintained zbus-based Secret Service store
+/// (secret-service 6 / zbus 6) that keyring 5 will adopt. Storage layouts
+/// match what earlier versions wrote, so existing master keys stay readable
+/// on every platform.
+#[cfg(not(target_os = "android"))]
+mod native_keyring {
+    use std::sync::LazyLock;
+
+    pub use keyring_core::{Error, Result};
+
+    static STORE_INIT: LazyLock<Result<()>> = LazyLock::new(set_default_store);
+
+    fn set_default_store() -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let store = apple_native_keyring_store::keychain::Store::new()?;
+        #[cfg(target_os = "ios")]
+        let store = apple_native_keyring_store::protected::Store::new()?;
+        #[cfg(target_os = "windows")]
+        let store = windows_native_keyring_store::Store::new()?;
+        #[cfg(all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+        ))]
+        let store = zbus_secret_service_keyring_store::Store::new()?;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows",
+            all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))
+        ))]
+        {
+            keyring_core::set_default_store(store);
+            return Ok(());
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows",
+            all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))
+        )))]
+        Err(Error::Invalid(
+            "platform".to_string(),
+            "must be macOS, iOS, Windows, or a non-Android *nix variant".to_string(),
+        ))
+    }
+
+    /// A credential entry backed by the process-wide default store.
+    pub struct Entry(keyring_core::Entry);
+
+    impl Entry {
+        pub fn new(service: &str, user: &str) -> Result<Self> {
+            if STORE_INIT.is_err() {
+                return Err(Error::NoDefaultStore);
+            }
+            Ok(Self(keyring_core::Entry::new(service, user)?))
+        }
+
+        pub fn get_password(&self) -> Result<String> {
+            self.0.get_password()
+        }
+
+        pub fn set_password(&self, password: &str) -> Result<()> {
+            self.0.set_password(password)
+        }
+    }
+}
 
 // ============================================================================
 // Database Schema

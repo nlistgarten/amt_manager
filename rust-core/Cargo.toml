@@ -56,9 +56,28 @@ features = ["std", "std_rng"]
 
 # Preserve the existing native TLS backend and OS credential store on
 # supported platforms. Android stores secrets through Flutter secure storage.
+# Credential storage links keyring-core directly to per-platform stores
+# instead of using the keyring v1 facade. On Linux this uses the actively
+# maintained zbus-based Secret Service store (secret-service 6 / zbus 6, the
+# backend keyring 5 will adopt) rather than the keyring 3 dbus-secret-service
+# chain; zbus 6 fixed RUSTSEC-2026-0752 and dropped the flagged unmaintained
+# zvariant family, so the dependency graph is advisory-clean. Storage layouts
+# are unchanged across all platforms, so existing stored master keys stay
+# readable: Keychain / iOS Protected Data generic passwords keyed by
+# service + account, Windows credentials named "{user}.{service}", and
+# Secret Service items with service/username attributes.
 [target.'cfg(not(target_os = "android"))'.dependencies]
 reqwest = { version = "0.12", features = ["default-tls"] }
-keyring = { version = "=3.6.3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+keyring-core = "1"
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain", "protected"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1"
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+zbus-secret-service-keyring-store = { version = "2.1", features = ["crypto-rust"] }
 
 [profile.release]
 opt-level = 3
