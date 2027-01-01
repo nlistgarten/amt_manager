@@ -2,6 +2,16 @@
 
 First, [check that the machine supports AMT](index.md#how-amt-fits-into-vpro). Enable and configure AMT on a management network you administer before connecting. For a trial without network traffic, use the [demo](demo.md).
 
+## Firmware and TLS
+
+AMT Manager uses Transport Layer Security (TLS) to encrypt connections to a device. The app or relay must agree with the device on a TLS version and a set of encryption algorithms (a cipher suite).
+
+[AMT Manager’s TLS library](https://rustls.dev/docs/rustls/index.html) supports TLS 1.2 and 1.3. [Intel documents TLS 1.2 support starting with AMT 12](https://software.intel.com/sites/manageability/AMT_Implementation_and_Reference_Guide/WordDocuments/transportlayersecurity.htm). An older PC can appear in a scan even if it cannot connect over TLS. On AMT 12 or newer, the available cipher suites still depend on the firmware revision.
+
+Before buying a PC for remote KVM, confirm the AMT firmware version and hardware KVM support for the exact configuration. If possible, test both HTTPS management (usually port 16993) and KVM over TLS (usually port 16995). The [in-app consent prompt](console.md#request-local-consent) needs HTTPS even when you use a relay.
+
+If the TLS handshake fails, review the manufacturer’s firmware updates and the device’s TLS settings. Keep TLS and certificate verification enabled.
+
 ## Choose a path
 
 The regular app tries to load the Rust core at startup. When available, it can contact devices directly, including serial and KVM over TLS redirection. If loading fails, the app falls back to the [relay](relay.md). A relay needs network access to the controller. On a phone, `localhost` points to the phone itself.
