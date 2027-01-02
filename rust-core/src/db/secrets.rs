@@ -12,12 +12,109 @@
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 #[cfg(not(target_os = "android"))]
-use keyring::Entry;
+use native_keyring::{self as keyring, Entry};
 use rand::random;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
+
+/// Native credential-store wiring replacing the previous `keyring` facade.
+///
+/// Mirrors keyring 4's v1 store selection (Keychain on macOS, Windows
+/// Credential Manager on Windows) with two deliberate differences: iOS uses
+/// the Protected Data store like keyring 3's iOS backend did, and Linux plus
+/// other *nix use the actively maintained zbus-based Secret Service store
+/// (secret-service 6 / zbus 6) that keyring 5 will adopt. Storage layouts
+/// match what earlier versions wrote, so existing master keys stay readable
+/// on every platform.
+#[cfg(not(target_os = "android"))]
+mod native_keyring {
+    use once_cell::sync::OnceCell;
+
+    pub use keyring_core::{Error, Result};
+
+    // Secret Service can be unavailable at startup. Only cache a successful connection.
+    static STORE_INIT: OnceCell<()> = OnceCell::new();
+
+    fn ensure_store(ready: &OnceCell<()>, initialize: impl FnOnce() -> Result<()>) -> Result<()> {
+        if let Err(err) = ready.get_or_try_init(initialize) {
+            // Keep the public error stable but never hide the underlying cause.
+            log::warn!("Credential store initialization failed: {err}");
+            return Err(Error::NoDefaultStore);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retries_store_initialization_after_failure() {
+        let ready = OnceCell::new();
+        assert!(matches!(
+            ensure_store(&ready, || Err(Error::NoDefaultStore)),
+            Err(Error::NoDefaultStore)
+        ));
+        ensure_store(&ready, || Ok(())).expect("retry after the service recovers");
+        ensure_store(&ready, || panic!("store already initialized")).unwrap();
+    }
+
+    fn set_default_store() -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let store = apple_native_keyring_store::keychain::Store::new()?;
+        #[cfg(target_os = "ios")]
+        let store = apple_native_keyring_store::protected::Store::new()?;
+        #[cfg(target_os = "windows")]
+        let store = windows_native_keyring_store::Store::new()?;
+        #[cfg(all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+        ))]
+        let store = zbus_secret_service_keyring_store::Store::new()?;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows",
+            all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            )
+        ))]
+        {
+            keyring_core::set_default_store(store);
+            Ok(())
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows",
+            all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            )
+        )))]
+        Err(Error::Invalid(
+            "platform".to_string(),
+            "must be macOS, iOS, Windows, or a non-Android *nix variant".to_string(),
+        ))
+    }
+
+    /// A credential entry backed by the process-wide default store.
+    pub struct Entry(keyring_core::Entry);
+
+    impl Entry {
+        pub fn new(service: &str, user: &str) -> Result<Self> {
+            ensure_store(&STORE_INIT, set_default_store)?;
+            Ok(Self(keyring_core::Entry::new(service, user)?))
+        }
+
+        pub fn get_password(&self) -> Result<String> {
+            self.0.get_password()
+        }
+
+        pub fn set_password(&self, password: &str) -> Result<()> {
+            self.0.set_password(password)
+        }
+    }
+}
 
 // ============================================================================
 // Database Schema

@@ -2,7 +2,21 @@
 //! Never use the production service name, account or master key.
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
-use keyring::{Entry, Error};
+// Wire keyring-core to the same native store secrets.rs uses on each platform.
+use std::sync::Once;
+static INIT: Once = Once::new();
+
+fn init_store() {
+    INIT.call_once(|| {
+        #[cfg(target_os = "macos")]
+        let store = apple_native_keyring_store::keychain::Store::new().unwrap();
+        #[cfg(target_os = "windows")]
+        let store = windows_native_keyring_store::Store::new().unwrap();
+        keyring_core::set_default_store(store);
+    });
+}
+
+use keyring_core::{Entry, Error};
 use std::{env, process::Command};
 
 #[test]
@@ -13,6 +27,7 @@ fn desktop_keyring() {
         Ok("github-hosted")
     );
     assert_eq!(env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    init_store();
     let child = env::var("AMT_TEST_SLOT").ok();
     let id = child
         .clone()
