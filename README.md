@@ -13,6 +13,8 @@
 
 Intel® Active Management Technology (AMT) runs in a PC’s firmware. It can help you reach a home server even when the operating system won’t start. Some Intel vPro® PCs have AMT. Others have Standard Manageability, which lacks remote keyboard, video and mouse (KVM) access. [Find out what your machine supports](docs/index.md#how-amt-fits-into-vpro).
 
+If you’re choosing hardware, look for [AMT 12 or newer and compatible TLS settings](docs/homelab.md#firmware-and-tls). For remote KVM, confirm that the exact PC configuration supports it.
+
 ## Try it without a device
 
 Install [Flutter, Rust and the tools for your platform](docs/build.md). From the repository root on macOS, run
