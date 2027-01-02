@@ -30,11 +30,30 @@ use uuid::Uuid;
 /// on every platform.
 #[cfg(not(target_os = "android"))]
 mod native_keyring {
-    use std::sync::LazyLock;
+    use once_cell::sync::OnceCell;
 
     pub use keyring_core::{Error, Result};
 
-    static STORE_INIT: LazyLock<Result<()>> = LazyLock::new(set_default_store);
+    // Secret Service can be unavailable at startup. Only cache a successful connection.
+    static STORE_INIT: OnceCell<()> = OnceCell::new();
+
+    fn ensure_store(ready: &OnceCell<()>, initialize: impl FnOnce() -> Result<()>) -> Result<()> {
+        ready
+            .get_or_try_init(initialize)
+            .map_err(|_| Error::NoDefaultStore)?;
+        Ok(())
+    }
+
+    #[test]
+    fn retries_store_initialization_after_failure() {
+        let ready = OnceCell::new();
+        assert!(matches!(
+            ensure_store(&ready, || Err(Error::NoDefaultStore)),
+            Err(Error::NoDefaultStore)
+        ));
+        ensure_store(&ready, || Ok(())).expect("retry after the service recovers");
+        ensure_store(&ready, || panic!("store already initialized")).unwrap();
+    }
 
     fn set_default_store() -> Result<()> {
         #[cfg(target_os = "macos")]
@@ -81,9 +100,7 @@ mod native_keyring {
 
     impl Entry {
         pub fn new(service: &str, user: &str) -> Result<Self> {
-            if STORE_INIT.is_err() {
-                return Err(Error::NoDefaultStore);
-            }
+            ensure_store(&STORE_INIT, set_default_store)?;
             Ok(Self(keyring_core::Entry::new(service, user)?))
         }
 
