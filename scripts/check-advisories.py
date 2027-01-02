@@ -6,15 +6,11 @@ import subprocess
 import sys
 
 LOCKS = ["pubspec.lock", "rust-core/Cargo.lock", "relay-server/Cargo.lock"]
-# Cargo locks the optional async Secret Service backend and jiff's defmt support
-# even when the compiled graph uses neither. Never waive a reachable package.
+# Cargo locks jiff's defmt support even when the compiled graph uses it not.
+# The zbus 4.x/zvariant 4.x entries were retired with the keyring-core wiring
+# replacement: no lockfile selects those versions any more. Never waive a
+# reachable package.
 INACTIVE = {
-    ("zbus", "4.4.0", "RUSTSEC-2026-0724"),
-    ("zbus", "4.4.0", "RUSTSEC-2026-0740"),
-    ("zvariant", "4.2.0", "RUSTSEC-2026-0741"),
-    ("zbus_names", "3.0.0", "RUSTSEC-2026-0371"),
-    ("zvariant", "4.2.0", "RUSTSEC-2026-0370"),
-    ("zvariant_derive", "4.2.0", "RUSTSEC-2026-0372"),
     ("proc-macro-error2", "2.0.1", "RUSTSEC-2026-0173"),
 }
 REVIEW = datetime.date(2027, 3, 29)

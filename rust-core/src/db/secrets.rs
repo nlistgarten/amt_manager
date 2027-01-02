@@ -38,9 +38,11 @@ mod native_keyring {
     static STORE_INIT: OnceCell<()> = OnceCell::new();
 
     fn ensure_store(ready: &OnceCell<()>, initialize: impl FnOnce() -> Result<()>) -> Result<()> {
-        ready
-            .get_or_try_init(initialize)
-            .map_err(|_| Error::NoDefaultStore)?;
+        if let Err(err) = ready.get_or_try_init(initialize) {
+            // Keep the public error stable but never hide the underlying cause.
+            log::warn!("Credential store initialization failed: {err}");
+            return Err(Error::NoDefaultStore);
+        }
         Ok(())
     }
 
